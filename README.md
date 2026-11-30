@@ -3,7 +3,8 @@
 Thin, dependency-minimal semantic dataframe ops over Polars. No platform,
 no planner, no BYO-keys-to-someone-else's-product.
 
-Three hard dependencies: `polars`, `pydantic`, `httpx`. Works against any
+Five hard dependencies: `polars`, `pydantic` and `httpx` for the core,
+plus `numpy` and `usearch` for `sim_join`. Works against any
 OpenAI-compatible `/v1/chat/completions` endpoint — local or cloud — with
 no provider-specific branching.
 
