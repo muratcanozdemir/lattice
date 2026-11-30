@@ -29,6 +29,7 @@ semantic_extract_async() directly and await it instead.
 from __future__ import annotations
 
 import asyncio
+import string
 import types
 import typing
 from typing import Any
@@ -85,6 +86,32 @@ def _model_to_dict(model: BaseModel | None, schema: type[BaseModel]) -> dict[str
     return model.model_dump()
 
 
+def _check_prompt_template(prompt_template: str) -> None:
+    """The template must reference {text} and nothing else.
+
+    Checked once up front: otherwise a template without {text} sends the
+    same prompt for every row, and a stray brace (e.g. a JSON example in
+    the prompt) fails with a KeyError on the first row only after the
+    batch has started.
+    """
+    try:
+        fields = {
+            name
+            for _, name, _, _ in string.Formatter().parse(prompt_template)
+            if name is not None
+        }
+    except ValueError as exc:
+        raise ValueError(
+            f"prompt_template is not a valid str.format() template: {exc}. "
+            f"Write literal braces as {{{{ and }}}}."
+        ) from exc
+    if fields != {"text"}:
+        raise ValueError(
+            f"prompt_template must contain {{text}} and no other fields, "
+            f"got {sorted(fields)}. Write literal braces as {{{{ and }}}}."
+        )
+
+
 async def semantic_extract_async(
     df: pl.DataFrame,
     *,
@@ -100,14 +127,19 @@ async def semantic_extract_async(
     """Async entry point - await this directly if you're already in a loop.
 
     prompt_template is a str.format() template; the source text for each
-    row is substituted as {text}. Cross-row concurrency is bounded by
+    row is substituted as {text}; literal braces must be doubled. Rows
+    whose text is null get a null result without calling the model.
+    Cross-row concurrency is bounded by
     client's own max_concurrency/rpm/tpm, not by anything in this module -
     all rows are submitted via asyncio.gather and the client's semaphore
     does the throttling.
     """
+    _check_prompt_template(prompt_template)
     texts = df.get_column(text_column).to_list()
 
-    async def _one(text: str) -> BaseModel | None:
+    async def _one(text: object) -> BaseModel | None:
+        if text is None:
+            return None
         prompt = prompt_template.format(text=text)
         return await extract(
             client,
