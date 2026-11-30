@@ -199,7 +199,9 @@ class LLMClient:
 
         choice = data["choices"][0]["message"]
         return ChatResult(
-            text=choice.get("content", ""),
+            # `or`, not a .get() default: servers send "content": null for
+            # refusals, tool-call-only turns and some truncated replies.
+            text=choice.get("content") or "",
             usage=usage,
             model=data.get("model", self.config.model),
             raw=data,

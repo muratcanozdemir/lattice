@@ -117,6 +117,20 @@ async def test_handles_null_usage_in_response():
 
 
 @pytest.mark.asyncio
+async def test_handles_null_content_in_response():
+    with respx.mock(base_url="http://localhost:8080") as mock:
+        response = _completion_response()
+        response["choices"][0]["message"]["content"] = None
+        mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=response)
+        )
+        config = ClientConfig(base_url="http://localhost:8080", model="test-model")
+        async with LLMClient(config) as client:
+            result = await client.acomplete([{"role": "user", "content": "hi"}])
+            assert result.text == ""
+
+
+@pytest.mark.asyncio
 async def test_handles_none_content_in_input_message():
     with respx.mock(base_url="http://localhost:8080") as mock:
         mock.post("/v1/chat/completions").mock(
