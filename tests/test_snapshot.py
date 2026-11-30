@@ -1,4 +1,5 @@
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta, timezone
 
 import polars as pl
 import pytest
@@ -74,3 +75,215 @@ def test_tables_are_isolated(tmp_path):
     write_snapshot(df_b, table="table_b", root=tmp_path)
     plt.assert_frame_equal(read_latest("table_a", root=tmp_path), df_a)
     plt.assert_frame_equal(read_latest("table_b", root=tmp_path), df_b)
+
+
+# --- edge cases ---------------------------------------------------------
+
+T1 = datetime(2025, 1, 1, tzinfo=UTC)
+T2 = datetime(2025, 1, 2, tzinfo=UTC)
+
+
+def _manifest(root, table) -> dict:
+    return json.loads((root / table / "manifest.json").read_text())
+
+
+def test_same_timestamp_twice_raises_and_keeps_the_first_snapshot(tmp_path):
+    first = pl.DataFrame({"a": [1]})
+    path = write_snapshot(first, table="t", root=tmp_path, timestamp=T1)
+    before = _manifest(tmp_path, "t")
+    with pytest.raises(FileExistsError):
+        write_snapshot(pl.DataFrame({"a": [2]}), table="t", root=tmp_path, timestamp=T1)
+    assert _manifest(tmp_path, "t") == before
+    plt.assert_frame_equal(pl.read_parquet(path), first)
+    plt.assert_frame_equal(read_latest("t", root=tmp_path), first)
+
+
+def test_untracked_file_with_the_same_name_is_not_overwritten(tmp_path):
+    (tmp_path / "t").mkdir()
+    stray = tmp_path / "t" / "t_20250101T000000000000Z.parquet"
+    stray.write_bytes(b"not mine")
+    with pytest.raises(FileExistsError):
+        write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path, timestamp=T1)
+    assert stray.read_bytes() == b"not mine"
+    assert list_snapshots("t", root=tmp_path) == []
+
+
+BAD_TABLES = ["", ".", "..", "../escape", "a/b", "/abs", "a\\b", "nul\0byte"]
+
+
+@pytest.mark.parametrize("table", BAD_TABLES)
+def test_write_rejects_table_names_that_are_not_a_plain_directory(tmp_path, table):
+    root = tmp_path / "root"
+    with pytest.raises(ValueError, match="table must be"):
+        write_snapshot(pl.DataFrame({"a": [1]}), table=table, root=root)
+    assert not any(tmp_path.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("table", BAD_TABLES)
+def test_reads_reject_the_same_table_names(tmp_path, table):
+    with pytest.raises(ValueError, match="table must be"):
+        read_latest(table, root=tmp_path)
+    with pytest.raises(ValueError, match="table must be"):
+        list_snapshots(table, root=tmp_path)
+    with pytest.raises(ValueError, match="table must be"):
+        rollback(table, root=tmp_path, to_snapshot="x.parquet")
+
+
+@pytest.mark.parametrize("table", ["v1.2", "my-table", "with space", "ünïcode", "...x"])
+def test_unusual_but_plain_table_names_work(tmp_path, table):
+    df = pl.DataFrame({"a": [1]})
+    path = write_snapshot(df, table=table, root=tmp_path)
+    assert path.parent == tmp_path / table
+    plt.assert_frame_equal(read_latest(table, root=tmp_path), df)
+
+
+def test_naive_timestamp_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="timezone-aware"):
+        write_snapshot(
+            pl.DataFrame({"a": [1]}),
+            table="t",
+            root=tmp_path,
+            timestamp=datetime(2025, 1, 1, 12),
+        )
+    assert not (tmp_path / "t").exists() or not any((tmp_path / "t").iterdir())
+
+
+def test_non_utc_timestamp_is_stored_as_utc(tmp_path):
+    plus_five = timezone(timedelta(hours=5))
+    path = write_snapshot(
+        pl.DataFrame({"a": [1]}),
+        table="t",
+        root=tmp_path,
+        timestamp=datetime(2025, 1, 1, 12, tzinfo=plus_five),
+    )
+    assert path.name == "t_20250101T070000000000Z.parquet"
+
+
+def test_same_instant_in_two_timezones_is_the_same_snapshot(tmp_path):
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path, timestamp=T1)
+    same_instant = T1.astimezone(timezone(timedelta(hours=-8)))
+    with pytest.raises(FileExistsError):
+        write_snapshot(
+            pl.DataFrame({"a": [2]}), table="t", root=tmp_path, timestamp=same_instant
+        )
+
+
+def test_microseconds_keep_snapshots_apart(tmp_path):
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path, timestamp=T1)
+    write_snapshot(
+        pl.DataFrame({"a": [2]}),
+        table="t",
+        root=tmp_path,
+        timestamp=T1 + timedelta(microseconds=1),
+    )
+    assert list_snapshots("t", root=tmp_path) == [
+        "t_20250101T000000000000Z.parquet",
+        "t_20250101T000000000001Z.parquet",
+    ]
+
+
+def test_default_timestamps_do_not_collide(tmp_path):
+    for i in range(20):
+        write_snapshot(pl.DataFrame({"a": [i]}), table="t", root=tmp_path)
+    assert len(set(list_snapshots("t", root=tmp_path))) == 20
+    assert read_latest("t", root=tmp_path)["a"].to_list() == [19]
+
+
+def test_latest_is_the_last_written_not_the_newest_timestamp(tmp_path):
+    write_snapshot(pl.DataFrame({"a": [2]}), table="t", root=tmp_path, timestamp=T2)
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path, timestamp=T1)
+    assert read_latest("t", root=tmp_path)["a"].to_list() == [1]
+    assert list_snapshots("t", root=tmp_path)[-1].startswith("t_20250101")
+
+
+def test_root_can_be_a_string_and_is_created(tmp_path):
+    root = tmp_path / "deep" / "er"
+    path = write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=str(root))
+    assert path == root / "t" / path.name
+    assert path.exists()
+    assert list_snapshots("t", root=str(root)) == [path.name]
+
+
+def test_written_path_is_what_the_manifest_points_at(tmp_path):
+    path = write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path)
+    assert _manifest(tmp_path, "t") == {"latest": path.name, "snapshots": [path.name]}
+
+
+def test_empty_frame_round_trips_with_its_schema(tmp_path):
+    df = pl.DataFrame(
+        schema={"s": pl.Utf8, "i": pl.Int32, "l": pl.List(pl.Float64), "d": pl.Date}
+    )
+    write_snapshot(df, table="t", root=tmp_path)
+    plt.assert_frame_equal(read_latest("t", root=tmp_path), df)
+
+
+def test_nested_and_null_values_round_trip(tmp_path):
+    df = pl.DataFrame(
+        {
+            "s": ["a", None],
+            "l": [[1.0, 2.0], None],
+            "st": [{"x": 1, "y": "b"}, None],
+            "t": [datetime(2025, 1, 1, tzinfo=UTC), None],
+        }
+    )
+    write_snapshot(df, table="t", root=tmp_path)
+    plt.assert_frame_equal(read_latest("t", root=tmp_path), df)
+
+
+def test_write_after_rollback_becomes_latest_and_keeps_history(tmp_path):
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path, timestamp=T1)
+    write_snapshot(pl.DataFrame({"a": [2]}), table="t", root=tmp_path, timestamp=T2)
+    first = list_snapshots("t", root=tmp_path)[0]
+    rollback("t", root=tmp_path, to_snapshot=first)
+    write_snapshot(
+        pl.DataFrame({"a": [3]}),
+        table="t",
+        root=tmp_path,
+        timestamp=datetime(2025, 1, 3, tzinfo=UTC),
+    )
+    assert read_latest("t", root=tmp_path)["a"].to_list() == [3]
+    assert len(list_snapshots("t", root=tmp_path)) == 3
+
+
+def test_rollback_forward_again_after_rolling_back(tmp_path):
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path, timestamp=T1)
+    write_snapshot(pl.DataFrame({"a": [2]}), table="t", root=tmp_path, timestamp=T2)
+    first, second = list_snapshots("t", root=tmp_path)
+    rollback("t", root=tmp_path, to_snapshot=first)
+    rollback("t", root=tmp_path, to_snapshot=second)
+    assert read_latest("t", root=tmp_path)["a"].to_list() == [2]
+
+
+def test_rollback_to_the_current_latest_changes_nothing(tmp_path):
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path)
+    before = _manifest(tmp_path, "t")
+    rollback("t", root=tmp_path, to_snapshot=before["latest"])
+    assert _manifest(tmp_path, "t") == before
+
+
+def test_rollback_to_another_tables_snapshot_is_rejected(tmp_path):
+    other = write_snapshot(pl.DataFrame({"a": [1]}), table="other", root=tmp_path)
+    write_snapshot(pl.DataFrame({"a": [2]}), table="t", root=tmp_path)
+    with pytest.raises(ValueError, match="not a known snapshot"):
+        rollback("t", root=tmp_path, to_snapshot=other.name)
+
+
+def test_list_snapshots_returns_a_copy(tmp_path):
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path)
+    listed = list_snapshots("t", root=tmp_path)
+    listed.clear()
+    assert len(list_snapshots("t", root=tmp_path)) == 1
+
+
+def test_read_latest_when_the_snapshot_file_was_deleted_raises(tmp_path):
+    path = write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path)
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        read_latest("t", root=tmp_path)
+
+
+def test_table_name_that_prefixes_another_is_isolated(tmp_path):
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path)
+    write_snapshot(pl.DataFrame({"a": [2]}), table="t_2", root=tmp_path)
+    assert read_latest("t", root=tmp_path)["a"].to_list() == [1]
+    assert len(list_snapshots("t", root=tmp_path)) == 1
