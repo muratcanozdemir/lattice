@@ -89,7 +89,7 @@ def _parse_and_validate(text: str, schema: type[ModelT]) -> ModelT:
     # Some backends wrap output in markdown fences despite instructions not to.
     if stripped.startswith("```"):
         stripped = stripped.strip("`")
-        if stripped.startswith("json"):
+        if stripped[:4].lower() == "json":
             stripped = stripped[4:]
         stripped = stripped.strip()
     data = json.loads(stripped)
@@ -112,6 +112,10 @@ async def extract(
     Returns ModelT under FailureMode.RAISE (or raises ExtractionError).
     Returns ModelT | None under FailureMode.NONE.
     """
+    if max_validation_retries < 0:
+        raise ValueError(
+            f"max_validation_retries must be >= 0, got {max_validation_retries}"
+        )
     messages: list[dict[str, str]] = []
     if system_prompt is not None:
         messages.append({"role": "system", "content": system_prompt})
