@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import UTC, datetime, timedelta, timezone
 
 import polars as pl
@@ -287,3 +288,83 @@ def test_table_name_that_prefixes_another_is_isolated(tmp_path):
     write_snapshot(pl.DataFrame({"a": [2]}), table="t_2", root=tmp_path)
     assert read_latest("t", root=tmp_path)["a"].to_list() == [1]
     assert len(list_snapshots("t", root=tmp_path)) == 1
+
+
+# --- crash safety -------------------------------------------------------
+
+
+def _leftovers(root) -> list[str]:
+    return sorted(p.name for p in root.rglob("*") if p.name.endswith(".tmp"))
+
+
+def test_failed_manifest_rename_keeps_the_old_manifest(tmp_path, monkeypatch):
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path, timestamp=T1)
+    before = (tmp_path / "t" / "manifest.json").read_text()
+    real_replace = os.replace
+
+    def failing_replace(src, dst):
+        if str(dst).endswith("manifest.json"):
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("lattice.snapshot.os.replace", failing_replace)
+    with pytest.raises(OSError, match="disk full"):
+        write_snapshot(pl.DataFrame({"a": [2]}), table="t", root=tmp_path, timestamp=T2)
+    assert (tmp_path / "t" / "manifest.json").read_text() == before
+    assert read_latest("t", root=tmp_path)["a"].to_list() == [1]
+    assert _leftovers(tmp_path) == []
+
+
+def test_failed_parquet_write_leaves_no_file_and_no_manifest_entry(
+    tmp_path, monkeypatch
+):
+    def failing_write(self, path, *args, **kwargs):
+        with open(path, "wb") as handle:
+            handle.write(b"PAR1 truncated")
+        raise OSError("killed mid-write")
+
+    monkeypatch.setattr(pl.DataFrame, "write_parquet", failing_write)
+    with pytest.raises(OSError, match="mid-write"):
+        write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path, timestamp=T1)
+    assert list((tmp_path / "t").iterdir()) == []
+    assert list_snapshots("t", root=tmp_path) == []
+    # the same timestamp can be written once the failure is gone
+    monkeypatch.undo()
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path, timestamp=T1)
+    assert read_latest("t", root=tmp_path)["a"].to_list() == [1]
+
+
+def test_interrupt_during_write_cleans_up_too(tmp_path, monkeypatch):
+    def interrupted(self, path, *args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pl.DataFrame, "write_parquet", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path)
+    assert _leftovers(tmp_path) == []
+
+
+def test_successful_writes_leave_no_temporary_files(tmp_path):
+    for i in range(3):
+        write_snapshot(pl.DataFrame({"a": [i]}), table="t", root=tmp_path)
+    rollback("t", root=tmp_path, to_snapshot=list_snapshots("t", root=tmp_path)[0])
+    assert _leftovers(tmp_path) == []
+    assert sorted(
+        p.name for p in (tmp_path / "t").iterdir() if p.suffix == ".json"
+    ) == ["manifest.json"]
+
+
+def test_failed_rollback_keeps_the_manifest(tmp_path, monkeypatch):
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path, timestamp=T1)
+    write_snapshot(pl.DataFrame({"a": [2]}), table="t", root=tmp_path, timestamp=T2)
+    first = list_snapshots("t", root=tmp_path)[0]
+
+    def failing_replace(src, dst):
+        raise OSError("read-only")
+
+    monkeypatch.setattr("lattice.snapshot.os.replace", failing_replace)
+    with pytest.raises(OSError):
+        rollback("t", root=tmp_path, to_snapshot=first)
+    monkeypatch.undo()
+    assert read_latest("t", root=tmp_path)["a"].to_list() == [2]
+    assert _leftovers(tmp_path) == []
