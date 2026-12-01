@@ -1,4 +1,6 @@
 import json
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 
 import httpx
 import pytest
@@ -750,3 +752,167 @@ async def test_malformed_response_without_metrics_still_raises_llm_error():
         async with LLMClient(_config()) as client:
             with pytest.raises(LLMError, match="malformed"):
                 await client.acomplete([{"role": "user", "content": "hi"}])
+
+
+# --- Retry-After --------------------------------------------------------
+
+
+async def _sleeps_for(responses, monkeypatch, **config_overrides):
+    """Run one call against `responses`, recording every backoff sleep.
+    Returns (result or exception, sleeps, route)."""
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("lattice.client.asyncio.sleep", fake_sleep)
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(side_effect=responses)
+        async with LLMClient(_config(**config_overrides)) as client:
+            try:
+                outcome = await client.acomplete([{"role": "user", "content": "hi"}])
+            except Exception as exc:  # noqa: BLE001 - returned for the test to inspect
+                outcome = exc
+    return outcome, sleeps, route
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 503])
+async def test_retry_after_seconds_is_waited_before_retrying(monkeypatch, status):
+    outcome, sleeps, route = await _sleeps_for(
+        [
+            httpx.Response(status, headers={"Retry-After": "7"}),
+            httpx.Response(200, json=_completion_response()),
+        ],
+        monkeypatch,
+    )
+    assert outcome.text == "hello"
+    assert sleeps == [7.0]
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_after_http_date_is_waited(monkeypatch):
+    when = format_datetime(datetime.now(UTC) + timedelta(seconds=30), usegmt=True)
+    outcome, sleeps, _ = await _sleeps_for(
+        [
+            httpx.Response(429, headers={"Retry-After": when}),
+            httpx.Response(200, json=_completion_response()),
+        ],
+        monkeypatch,
+    )
+    assert outcome.text == "hello"
+    assert 28 <= sleeps[0] <= 30
+
+
+@pytest.mark.asyncio
+async def test_retry_after_shorter_than_backoff_does_not_shorten_it(monkeypatch):
+    _, sleeps, _ = await _sleeps_for(
+        [
+            httpx.Response(429, headers={"Retry-After": "0"}),
+            httpx.Response(200, json=_completion_response()),
+        ],
+        monkeypatch,
+        backoff_base_seconds=2.0,
+    )
+    assert 2.0 <= sleeps[0] <= 2.2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header",
+    ["soon", "", "-5", "nan", "Mon, 01 Jan 2001 00:00:00 GMT"],
+    ids=["garbage", "empty", "negative", "nan", "past-date"],
+)
+async def test_unusable_or_past_retry_after_falls_back_to_backoff(monkeypatch, header):
+    outcome, sleeps, _ = await _sleeps_for(
+        [
+            httpx.Response(429, headers={"Retry-After": header}),
+            httpx.Response(200, json=_completion_response()),
+        ],
+        monkeypatch,
+        backoff_base_seconds=1.0,
+    )
+    assert outcome.text == "hello"
+    assert 1.0 <= sleeps[0] <= 1.1
+
+
+@pytest.mark.asyncio
+async def test_retry_after_beyond_the_cap_fails_without_waiting(monkeypatch):
+    outcome, sleeps, route = await _sleeps_for(
+        [
+            httpx.Response(429, headers={"Retry-After": "3600"}),
+            httpx.Response(200, json=_completion_response()),
+        ],
+        monkeypatch,
+        max_retry_after_seconds=60,
+    )
+    assert isinstance(outcome, LLMError)
+    assert "3600" in str(outcome) and "max_retry_after_seconds=60" in str(outcome)
+    assert sleeps == []
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_after_exactly_at_the_cap_is_waited(monkeypatch):
+    outcome, sleeps, _ = await _sleeps_for(
+        [
+            httpx.Response(429, headers={"Retry-After": "60"}),
+            httpx.Response(200, json=_completion_response()),
+        ],
+        monkeypatch,
+        max_retry_after_seconds=60,
+    )
+    assert outcome.text == "hello"
+    assert sleeps == [60.0]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_on_the_last_attempt_is_not_waited(monkeypatch):
+    outcome, sleeps, route = await _sleeps_for(
+        [httpx.Response(429, headers={"Retry-After": "5"})] * 2,
+        monkeypatch,
+        max_retries=1,
+    )
+    assert isinstance(outcome, LLMError)
+    assert "after 2 attempts" in str(outcome)
+    assert sleeps == [5.0]
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_after_applies_per_attempt(monkeypatch):
+    _, sleeps, _ = await _sleeps_for(
+        [
+            httpx.Response(503, headers={"Retry-After": "9"}),
+            httpx.Response(503),
+            httpx.Response(200, json=_completion_response()),
+        ],
+        monkeypatch,
+        backoff_base_seconds=0.5,
+    )
+    assert sleeps[0] == 9.0
+    assert 1.0 <= sleeps[1] <= 1.1  # second attempt: plain backoff 0.5 * 2
+
+
+@pytest.mark.asyncio
+async def test_retry_after_over_the_cap_counts_as_a_failed_call(monkeypatch):
+    metrics = MetricsCollector()
+
+    async def fake_sleep(seconds: float) -> None:
+        raise AssertionError("should not sleep")
+
+    monkeypatch.setattr("lattice.client.asyncio.sleep", fake_sleep)
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(429, headers={"Retry-After": "120"})
+        )
+        async with LLMClient(_config(), metrics=metrics) as client:
+            with pytest.raises(LLMError):
+                await client.acomplete([{"role": "user", "content": "hi"}])
+    assert metrics.metrics.num_failed_calls == 1
+
+
+def test_config_rejects_a_negative_retry_after_cap():
+    with pytest.raises(ValueError, match="max_retry_after_seconds"):
+        _config(max_retry_after_seconds=-1)
