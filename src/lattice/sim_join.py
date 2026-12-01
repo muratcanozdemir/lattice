@@ -9,8 +9,9 @@ Two methods, chosen explicitly by the caller - no silent magic:
     are exact and deterministic.
 
   method="approximate": HNSW via usearch. Genuinely sub-quadratic at
-    query time once the index is built. Not exact - HNSW trades a small,
-    tunable recall loss for speed; results may omit a true top-k neighbor
+    query time once the index is built. Not exact - HNSW trades a small
+    recall loss, tunable with connectivity/expansion_add/expansion_search,
+    for speed; results may omit a true top-k neighbor
     occasionally, especially at low `expansion_search`. The index is
     built single-threaded by default: usearch's multi-threaded insert
     produces a different graph on every run, and on small or clustered
@@ -232,6 +233,9 @@ def _sim_join_approximate(
     *,
     k: int,
     threads: int,
+    connectivity: int | None,
+    expansion_add: int | None,
+    expansion_search: int | None,
 ) -> tuple[list[npt.NDArray[np.int64]], list[FloatArray]]:
     from usearch.index import (
         BatchMatches,
@@ -243,7 +247,13 @@ def _sim_join_approximate(
     eff_k = min(k, n_right)
     dim = right_emb.shape[1]
 
-    index: Index = Index(ndim=dim, metric="cos")
+    index: Index = Index(
+        ndim=dim,
+        metric="cos",
+        connectivity=connectivity,
+        expansion_add=expansion_add,
+        expansion_search=expansion_search,
+    )
     index.add(np.arange(n_right, dtype=np.int64), right_emb, threads=threads)
 
     matches = index.search(left_emb, eff_k)
@@ -275,6 +285,9 @@ def sim_join(
     method: Literal["exact", "approximate"] = "exact",
     chunk_size: int = _DEFAULT_CHUNK_SIZE,
     threads: int = 1,
+    connectivity: int | None = None,
+    expansion_add: int | None = None,
+    expansion_search: int | None = None,
     similarity_col: str = "similarity",
     left_prefix: str = "left_",
     right_prefix: str = "right_",
@@ -290,7 +303,14 @@ def sim_join(
     deliberately for large `right` tables, not by default.
 
     `threads` sets how many threads build the approximate index (ignored
-    by method="exact"). The default 1 gives the same result on every
+    by method="exact").
+
+    `connectivity`, `expansion_add` and `expansion_search` tune the HNSW
+    index of method="approximate" (None keeps usearch's defaults): links
+    per node, candidates considered while building, and while searching.
+    Raising them trades build/query time and memory for recall; small
+    values lose neighbours quickly. They are rejected with method="exact",
+    which has nothing to tune. The default 1 gives the same result on every
     call; 0 uses all cores and builds faster, but the index - and so
     which neighbours are found - can then differ from run to run.
 
@@ -308,6 +328,18 @@ def sim_join(
         raise ValueError(f"method must be 'exact' or 'approximate', got {method!r}")
     if threads < 0:
         raise ValueError(f"threads must be >= 0, got {threads}")
+    hnsw = {
+        "connectivity": connectivity,
+        "expansion_add": expansion_add,
+        "expansion_search": expansion_search,
+    }
+    for name, value in hnsw.items():
+        if value is None:
+            continue
+        if method == "exact":
+            raise ValueError(f"{name} only applies to method='approximate'")
+        if value < 1:
+            raise ValueError(f"{name} must be >= 1, got {value}")
     _check_output_columns(
         left,
         right,
@@ -328,7 +360,13 @@ def sim_join(
         )
     else:
         top_idx, top_sim = _sim_join_approximate(
-            left_emb, right_emb, k=k, threads=threads
+            left_emb,
+            right_emb,
+            k=k,
+            threads=threads,
+            connectivity=connectivity,
+            expansion_add=expansion_add,
+            expansion_search=expansion_search,
         )
 
     return _assemble(

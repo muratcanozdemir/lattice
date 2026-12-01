@@ -692,3 +692,59 @@ def test_join_of_wide_frames_keeps_every_value_in_place():
         rid = row["right_id"]
         assert [row[f"right_c{j}"] for j in range(10)] == [rid + j for j in range(10)]
         assert row["left_label"] == f"l{row['left_id']}"
+
+
+# --- HNSW tuning ----------------------------------------------------------
+
+
+def _recall(k=10, **tuning) -> float:
+    """Recall of method="approximate" against method="exact" on random data
+    big enough for HNSW settings to matter."""
+    rng = np.random.default_rng(0)
+    left = _frame(rng.normal(size=(100, 32)).tolist())
+    right = _frame(rng.normal(size=(3000, 32)).tolist())
+    exact = _join(left, right, k=k)
+    approx = _join(left, right, k=k, method="approximate", **tuning)
+    hits = 0
+    for i in range(left.height):
+        truth = set(exact.filter(pl.col("left_id") == i)["right_id"])
+        found = set(approx.filter(pl.col("left_id") == i)["right_id"])
+        hits += len(truth & found)
+    return hits / (left.height * k)
+
+
+def test_small_hnsw_settings_lose_neighbours_and_large_ones_recover_them():
+    starved = _recall(connectivity=2, expansion_add=2, expansion_search=1)
+    default = _recall()
+    generous = _recall(connectivity=16, expansion_add=128, expansion_search=256)
+    assert starved < 0.5
+    assert default > 0.95
+    assert generous >= default
+
+
+@pytest.mark.parametrize("name", ["connectivity", "expansion_add", "expansion_search"])
+def test_hnsw_settings_are_rejected_for_exact(name):
+    with pytest.raises(ValueError, match=f"{name} only applies"):
+        _join(_frame([[1.0, 0.0]]), _frame([[1.0, 0.0]]), **{name: 8})
+
+
+@pytest.mark.parametrize("name", ["connectivity", "expansion_add", "expansion_search"])
+@pytest.mark.parametrize("value", [0, -4])
+def test_hnsw_settings_must_be_positive(name, value):
+    with pytest.raises(ValueError, match=f"{name} must be >= 1"):
+        _join(
+            _frame([[1.0, 0.0]]),
+            _frame([[1.0, 0.0]]),
+            method="approximate",
+            **{name: value},
+        )
+
+
+def test_tuned_approximate_join_is_repeatable():
+    rng = np.random.default_rng(5)
+    left = _frame(rng.normal(size=(10, 8)).tolist())
+    right = _frame(rng.normal(size=(400, 8)).tolist())
+    tuning = dict(connectivity=8, expansion_add=32, expansion_search=16)
+    first = _join(left, right, k=4, method="approximate", **tuning)
+    second = _join(left, right, k=4, method="approximate", **tuning)
+    assert first.equals(second)
