@@ -81,6 +81,19 @@ matches = sim_join(
 )
 ```
 
+## Releases
+
+Each [GitHub release](https://github.com/muratcanozdemir/lattice/releases)
+carries the wheel, the sdist, a CycloneDX SBOM of the runtime dependencies,
+SLSA build provenance and an SBOM attestation, and `SHA256SUMS`. The
+tagged code passes the test suite on Python 3.11-3.14 before anything is
+built from it. To check that a download was built by this repository's
+release workflow:
+
+```bash
+gh attestation verify lattice-0.1.0-py3-none-any.whl --repo muratcanozdemir/lattice
+```
+
 ## What this is not
 
 No dataframe planner, no MCP auto-generation, no managed table storage.
