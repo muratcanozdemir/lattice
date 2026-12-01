@@ -9,9 +9,9 @@ There is no way to `await` inside one without either:
       purpose - you lose cross-row concurrency, every row becomes a
       serial round trip), or
   (b) stepping outside the lazy/expression API entirely: pull the column
-      out as a list, run one asyncio.gather() over the whole batch with
-      the client's own semaphore providing the concurrency bound, then
-      reattach the results as a column.
+      out as a list, work through it with a pool of max_concurrency
+      async workers (the client's semaphore and rate limits still apply),
+      then reattach the results as a column.
 
 This module does (b). It is therefore a DataFrame-level function, not a
 Polars expression/plugin - you cannot compose it inside a
@@ -129,10 +129,14 @@ async def semantic_extract_async(
     prompt_template is a str.format() template; the source text for each
     row is substituted as {text}; literal braces must be doubled. Rows
     whose text is null get a null result without calling the model.
-    Cross-row concurrency is bounded by
-    client's own max_concurrency/rpm/tpm, not by anything in this module -
-    all rows are submitted via asyncio.gather and the client's semaphore
-    does the throttling.
+
+    Rows are worked through by client.config.max_concurrency workers, so
+    only that many are in flight at a time however large the frame (the
+    client's rpm/tpm buckets throttle further). After the first error - an
+    ExtractionError under FailureMode.RAISE, or an LLMError in either mode -
+    no new row is started: rows already in flight finish, then that first
+    error is raised. Rows after it are never sent, so a failing pipeline
+    stops spending on calls whose results would be discarded.
     """
     _check_prompt_template(prompt_template)
     texts = df.get_column(text_column).to_list()
@@ -150,13 +154,30 @@ async def semantic_extract_async(
             system_prompt=system_prompt,
         )
 
-    results_or_errors = await asyncio.gather(
-        *[_one(t) for t in texts], return_exceptions=True
-    )
-    for result in results_or_errors:
-        if isinstance(result, BaseException):
-            raise result
-    results = typing.cast("list[BaseModel | None]", results_or_errors)
+    results: list[BaseModel | None] = [None] * len(texts)
+    first_error: Exception | None = None
+    # One iterator shared by all workers: next() never awaits, so each row
+    # is handed to exactly one worker.
+    rows = iter(enumerate(texts))
+
+    async def _worker() -> None:
+        nonlocal first_error
+        for index, text in rows:
+            if first_error is not None:
+                return
+            try:
+                results[index] = await _one(text)
+            # Any error stops the batch; it is re-raised once every worker
+            # has finished the row it was on.
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                return
+
+    workers = min(client.config.max_concurrency, len(texts))
+    await asyncio.gather(*(_worker() for _ in range(workers)))
+    if first_error is not None:
+        raise first_error
 
     dicts = [_model_to_dict(r, schema) for r in results]
     struct_series = pl.Series(output_column, dicts, dtype=_struct_dtype(schema))

@@ -16,7 +16,7 @@ per table-build) and attach it to whichever client calls belong to it.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass

@@ -1,6 +1,6 @@
 import numpy as np
-import pytest
 import polars as pl
+import pytest
 
 from lattice import sim_join
 
@@ -96,7 +96,7 @@ def test_sim_join_prefixes_columns_to_avoid_collision():
 def test_sim_join_rejects_invalid_k():
     left = pl.DataFrame({"embedding": [[1.0]]})
     right = pl.DataFrame({"embedding": [[1.0]]})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="k must be"):
         sim_join(
             left,
             right,
@@ -110,7 +110,7 @@ def test_sim_join_rejects_non_positive_chunk_size():
     left = pl.DataFrame({"embedding": [[1.0, 0.0], [0.0, 1.0]]})
     right = pl.DataFrame({"embedding": [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]})
     for bad_chunk_size in (0, -1):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="chunk_size"):
             sim_join(
                 left,
                 right,
@@ -124,7 +124,7 @@ def test_sim_join_rejects_non_positive_chunk_size():
 def test_sim_join_rejects_dimension_mismatch():
     left = pl.DataFrame({"embedding": [[1.0, 0.0]]})
     right = pl.DataFrame({"embedding": [[1.0, 0.0, 0.0]]})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="dimension mismatch"):
         sim_join(
             left,
             right,
@@ -207,7 +207,7 @@ def test_sim_join_chunk_boundary_does_not_lose_the_best_match():
 def test_sim_join_rejects_unknown_method():
     left = pl.DataFrame({"embedding": [[1.0]]})
     right = pl.DataFrame({"embedding": [[1.0]]})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="method must be"):
         sim_join(
             left,
             right,
@@ -368,7 +368,7 @@ METHODS = pytest.mark.parametrize("method", ["exact", "approximate"])
 
 @METHODS
 @pytest.mark.parametrize(
-    "bad_right, match",
+    ("bad_right", "match"),
     [
         ([[1.0, 0.0], None], "null"),
         ([[1.0, 0.0], [1.0]], "equal length"),
@@ -410,7 +410,7 @@ def test_missing_embedding_column_raises():
 
 
 @pytest.mark.parametrize(
-    "kwargs, clash",
+    ("kwargs", "clash"),
     [
         (dict(left_prefix="", right_prefix=""), "embedding"),
         (dict(left_prefix="x_", right_prefix="x_"), "x_id"),
@@ -486,7 +486,7 @@ def test_exact_matches_a_brute_force_reference_on_random_tie_heavy_data():
         n_left, n_right = int(rng.integers(1, 6)), int(rng.integers(1, 30))
         dim, k = int(rng.integers(1, 5)), int(rng.integers(1, 8))
 
-        def one_hot(n):
+        def one_hot(n, dim=dim):
             v = np.zeros((n, dim))
             for row in range(n):
                 if rng.random() < 0.9:
@@ -593,7 +593,7 @@ def test_empty_side_returns_empty_frame(method, side):
 
 
 @pytest.mark.parametrize(
-    "kwargs, match",
+    ("kwargs", "match"),
     [
         (dict(k=0), "k must be"),
         (dict(k=-3), "k must be"),
@@ -618,7 +618,8 @@ def test_approximate_with_default_threads_repeats_exactly():
     left = _frame(rng.normal(size=(20, 8)).tolist())
     right = _frame(rng.normal(size=(300, 8)).tolist())
     runs = [_join(left, right, k=5, method="approximate") for _ in range(3)]
-    assert runs[0].equals(runs[1]) and runs[1].equals(runs[2])
+    assert runs[0].equals(runs[1])
+    assert runs[1].equals(runs[2])
 
 
 def test_approximate_accepts_all_cores():

@@ -1,6 +1,5 @@
 import asyncio
 import json
-from typing import Optional
 
 import httpx
 import polars as pl
@@ -157,7 +156,7 @@ async def test_semantic_extract_raise_mode_lets_all_rows_finish_before_raising()
 
 @pytest.mark.asyncio
 async def test_semantic_extract_runs_rows_concurrently():
-    """Cross-row concurrency comes from asyncio.gather + the client's own
+    """Cross-row concurrency comes from the worker pool + the client's own
     semaphore, not from anything Polars-specific - this just confirms the
     bridge doesn't accidentally serialize rows."""
     df = pl.DataFrame({"text": [f"row{i}" for i in range(5)]})
@@ -454,7 +453,7 @@ class AllTypes(BaseModel):
     f: float
     b: bool
     oi: int | None
-    of: Optional[float]
+    of: float | None
 
 
 def test_struct_dtype_maps_every_supported_type():
@@ -521,3 +520,137 @@ async def test_unsupported_schema_fails_after_extraction_not_silently():
 
     with pytest.raises(NotImplementedError):
         await _run(df, handler=handler, schema=WithList)
+
+
+# --- bounded workers ----------------------------------------------------
+
+
+def _config_with(max_concurrency: int) -> ClientConfig:
+    return ClientConfig(
+        base_url=BASE,
+        model="test-model",
+        max_retries=0,
+        rpm=10_000,
+        tpm=10_000_000,
+        max_concurrency=max_concurrency,
+    )
+
+
+async def _run_with(df, handler, *, max_concurrency, **kwargs):
+    kwargs.setdefault("failure_mode", FailureMode.RAISE)
+    kwargs.setdefault("max_validation_retries", 0)
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        route = mock.post("/v1/chat/completions").mock(side_effect=handler)
+        async with LLMClient(_config_with(max_concurrency)) as client:
+            try:
+                outcome = await semantic_extract_async(
+                    df,
+                    text_column="text",
+                    output_column="out",
+                    client=client,
+                    schema=Sentiment,
+                    prompt_template="{text}",
+                    **kwargs,
+                )
+            except Exception as exc:
+                outcome = exc
+    return outcome, route
+
+
+def _good_unless_bad(request: httpx.Request) -> httpx.Response:
+    if _prompt_of(request) == "bad":
+        return httpx.Response(200, json=_chat_response("not json"))
+    return httpx.Response(200, json=_chat_response(OK))
+
+
+@pytest.mark.asyncio
+async def test_no_new_rows_start_after_the_first_failure():
+    df = pl.DataFrame({"text": ["bad", "a", "b", "c", "d"]})
+    outcome, route = await _run_with(df, _good_unless_bad, max_concurrency=1)
+    assert isinstance(outcome, ExtractionError)
+    assert [_prompt_of(c.request) for c in route.calls] == ["bad"]
+
+
+@pytest.mark.asyncio
+async def test_rows_in_flight_at_the_failure_still_finish():
+    df = pl.DataFrame({"text": ["slow", "bad", "x", "y", "z"]})
+    finished: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        prompt = _prompt_of(request)
+        if prompt == "slow":
+            await asyncio.sleep(0.05)
+        response = _good_unless_bad(request)
+        finished.append(prompt)
+        return response
+
+    outcome, route = await _run_with(df, handler, max_concurrency=2)
+    assert isinstance(outcome, ExtractionError)
+    assert route.call_count == 2
+    assert sorted(finished) == ["bad", "slow"]
+
+
+@pytest.mark.asyncio
+async def test_llm_error_also_stops_new_rows_under_none_mode():
+    df = pl.DataFrame({"text": ["down", "a", "b"]})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if _prompt_of(request) == "down":
+            return httpx.Response(400)
+        return _good_unless_bad(request)
+
+    outcome, route = await _run_with(
+        df, handler, max_concurrency=1, failure_mode=FailureMode.NONE
+    )
+    assert isinstance(outcome, LLMError)
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_only_max_concurrency_rows_are_in_progress_at_once(monkeypatch):
+    """The client's semaphore already bounds HTTP requests; this checks the
+    rows themselves aren't all started (and held in memory) up front."""
+    from lattice import polars_ext
+
+    active = 0
+    peak = 0
+    real_extract = polars_ext.extract
+
+    async def counting_extract(*args, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            return await real_extract(*args, **kwargs)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(polars_ext, "extract", counting_extract)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.001)
+        return _good_unless_bad(request)
+
+    df = pl.DataFrame({"text": [f"row{i}" for i in range(60)]})
+    outcome, route = await _run_with(df, handler, max_concurrency=4)
+    assert outcome.height == 60
+    assert route.call_count == 60
+    assert peak == 4
+
+
+@pytest.mark.asyncio
+async def test_none_mode_degrades_every_failing_row_and_keeps_going():
+    df = pl.DataFrame({"text": ["bad", "a", "bad", "b"]})
+    outcome, route = await _run_with(
+        df, _good_unless_bad, max_concurrency=1, failure_mode=FailureMode.NONE
+    )
+    assert route.call_count == 4
+    assert outcome["out"].struct.field("label").to_list() == [None, "pos", None, "pos"]
+
+
+@pytest.mark.asyncio
+async def test_more_workers_than_rows_is_fine():
+    df = pl.DataFrame({"text": ["a"]})
+    outcome, route = await _run_with(df, _good_unless_bad, max_concurrency=16)
+    assert outcome.height == 1
+    assert route.call_count == 1
