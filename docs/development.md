@@ -15,7 +15,10 @@ uv run pytest --cov-fail-under=99
 CI runs all of these on Python 3.11 to 3.14, builds these docs with
 `mkdocs build --strict` (so a broken link or anchor fails), and checks
 that `pyproject.toml`, `uv.lock` and the release-please manifest agree on
-the version.
+the version. It also builds the release files exactly as a release does,
+with `scripts/build-release.sh`: the wheel and sdist, `twine check
+--strict`, and the SBOM with the fields its attestation needs. Only the
+attestations themselves are left to the release.
 
 ## Tests
 
@@ -56,7 +59,9 @@ it:
 New scripts in `examples/` are picked up by `tests/test_examples.py`;
 they should read the endpoint from `LATTICE_BASE_URL` and exit 0.
 
-Preview the docs:
+The docs are published to <https://muratcanozdemir.github.io/lattice/>
+by `.github/workflows/docs.yml` whenever `docs/` or `mkdocs.yml` changes
+on `main`. Preview them locally:
 
 <!-- docs-test: skip -->
 ```bash
@@ -78,7 +83,16 @@ release, and then:
 4. everything is attached to the GitHub release with `SHA256SUMS`;
 5. the same wheel and sdist are published to
    [PyPI](https://pypi.org/project/lattice-polars/) by trusted publishing
-   (no stored token), from the `pypi` environment.
+   (no stored token), from the `pypi` environment, once a maintainer
+   approves the deployment.
+
+If a release run fails partway, fix the cause on `main` and release the
+same tag again:
+
+<!-- docs-test: skip -->
+```bash
+gh workflow run release-please.yml --ref main -f tag=v0.1.0
+```
 
 To check that a download was built by this repository's release workflow:
 
