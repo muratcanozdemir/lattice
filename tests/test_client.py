@@ -677,9 +677,11 @@ async def test_tpm_reservation_is_kept_when_usage_is_unreported():
 
 @pytest.mark.parametrize(
     ("text", "expected"),
-    [("", 1), ("abc", 1), ("abcd", 1), ("a" * 8, 2), ("a" * 4001, 1000)],
+    [("", 1), ("abc", 1), ("abcd", 1), ("a" * 8, 2), ("a" * 4001, 1001)],
 )
-def test_estimate_tokens_is_chars_over_four_with_a_floor_of_one(text, expected):
+def test_estimate_tokens_is_chars_over_four_rounded_up_with_a_floor_of_one(
+    text, expected
+):
     assert _estimate_tokens(text) == expected
 
 
@@ -1133,3 +1135,82 @@ async def test_messages_may_be_any_sequence_of_mappings():
         {"role": "assistant", "content": None},
         {"role": "user", "content": [{"type": "text", "text": "hi"}]},
     ]
+
+
+# --- the token estimate learns from reported usage ----------------------
+
+
+def _usage_response(prompt_tokens: int) -> httpx.Response:
+    body = _completion_response(total=prompt_tokens + 5)
+    body["usage"] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": 5,
+        "total_tokens": prompt_tokens + 5,
+    }
+    return httpx.Response(200, json=body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chars", "prompt_tokens", "settles_near"),
+    [
+        (400, 200, 2.0),  # code or JSON: 2 chars a token
+        (400, 50, 8.0),  # long words: 8
+        (400, 4000, 0.5),  # implausible counts are clamped
+        (400, 1, 10.0),
+    ],
+)
+async def test_chars_per_token_converges_on_the_reported_ratio(
+    chars, prompt_tokens, settles_near
+):
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(
+            return_value=_usage_response(prompt_tokens)
+        )
+        async with LLMClient(_config()) as client:
+            assert client._chars_per_token == 4.0
+            for _ in range(20):
+                await client.acomplete([{"role": "user", "content": "x" * chars}])
+            assert client._chars_per_token == pytest.approx(settles_near, rel=0.01)
+
+
+@pytest.mark.asyncio
+async def test_one_response_moves_the_estimate_only_part_of_the_way():
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(return_value=_usage_response(200))
+        async with LLMClient(_config()) as client:
+            await client.acomplete([{"role": "user", "content": "x" * 400}])
+            # from 4.0 towards 2.0, by 30%
+            assert client._chars_per_token == pytest.approx(3.4)
+
+
+@pytest.mark.asyncio
+async def test_missing_prompt_token_counts_leave_the_estimate_alone():
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(return_value=_usage_response(0))
+        async with LLMClient(_config()) as client:
+            await client.acomplete([{"role": "user", "content": "x" * 400}])
+            await client.acomplete([{"role": "user", "content": ""}])
+            assert client._chars_per_token == 4.0
+
+
+@pytest.mark.asyncio
+async def test_a_learned_ratio_changes_what_is_reserved():
+    seen: list[float] = []
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(return_value=_usage_response(50))
+        async with LLMClient(_config(tpm=100_000)) as client:
+            real_acquire = client._tpm_bucket.acquire
+
+            async def recording_acquire(amount: float) -> None:
+                seen.append(amount)
+                await real_acquire(amount)
+
+            client._tpm_bucket.acquire = recording_acquire  # type: ignore[method-assign]
+            for _ in range(10):
+                await client.acomplete(
+                    [{"role": "user", "content": "x" * 400}], max_tokens=0
+                )
+    # 400 chars: 100 tokens reserved at first, about 50 once 8 chars a token is learned
+    assert seen[0] == 100 + 512  # max_tokens=0 falls back to 512, as before
+    assert seen[-1] < seen[0] - 40

@@ -48,25 +48,64 @@ All other columns are kept as they are; an existing column named
 
 ## Schemas
 
-The output is a Polars struct, so schemas are flat:
+The output column is a Polars struct with a field per schema field, and
+nested types map to nested Polars types:
 
 | Pydantic field | Polars dtype |
 |---|---|
-| `str` | `String` |
-| `int` | `Int64` |
-| `float` | `Float64` |
-| `bool` | `Boolean` |
-| `T \| None` of any of those | the same, nullable |
+| `str`, `int`, `float`, `bool` | `String`, `Int64`, `Float64`, `Boolean` |
+| `list[T]` | `List(T)`, lists of lists included |
+| a nested `BaseModel` | `Struct` of its fields |
+| `list[SomeModel]` | `List(Struct)` |
+| `Literal["a", "b"]`, a `str` `Enum` | `String` (the value) |
+| `Literal[1, 2]`, an `int` `Enum` | `Int64` |
+| `Literal[True, False]` | `Boolean` |
+| `Annotated[T, ...]` (e.g. with `Field(ge=0)`) | as `T` |
+| `T \| None` of any of these | the same, nullable |
 
-Lists, dicts, nested models, `Literal` and unions of several types raise
-`NotImplementedError`. Flatten the schema, or call [`extract`](extraction.md)
-yourself and build the column with Polars.
+```python
+from typing import Literal
+import polars as pl
+from pydantic import BaseModel
+from lattice import ClientConfig, FailureMode, LLMClient, semantic_extract
+
+class LineItem(BaseModel):
+    product: str
+    quantity: int
+
+class Order(BaseModel):
+    customer: str
+    priority: Literal["low", "normal", "urgent"]
+    items: list[LineItem]
+    notes: list[str] | None
+
+emails = pl.DataFrame({"body": ["Hi, Ana here: 3 toner cartridges and 1 box of paper, urgently please."]})
+client = LLMClient(ClientConfig(base_url="http://localhost:8080", model="local"))
+orders = semantic_extract(emails, text_column="body", output_column="order", client=client,
+                          schema=Order, prompt_template="Extract the order from this email: {text}",
+                          failure_mode=FailureMode.RAISE)
+
+print(orders.schema["order"])
+# one row per line item, with the order's customer alongside
+items = (orders.unnest("order")
+               .explode("items")
+               .unnest("items")
+               .select("customer", "product", "quantity"))
+print(items)
+assert items.columns == ["customer", "product", "quantity"]
+```
+
+Unions of several types (`int | str`), dicts, tuples, a `Literal` or
+`Enum` whose values have different types, and a model that contains
+itself have no Polars column type: they raise `NotImplementedError`
+before any call is made. Restructure the schema, or call
+[`extract`](extraction.md) yourself and build the column with Polars.
 
 ## Nulls and failures
 
 | Row | Result |
 |---|---|
-| text is null | null, without calling the model |
+| text is null | a struct of nulls, without calling the model |
 | valid answer | the struct |
 | no valid answer, `FailureMode.NONE` | a struct of nulls |
 | no valid answer, `FailureMode.RAISE` | the run stops with `ExtractionError` |
@@ -95,18 +134,28 @@ print(f"{missing.height} row(s) without a valid answer")
 
 The [per-batch log line](logging.md) gives the same counts.
 
+## Repeated texts are asked once
+
+Rows whose prompt comes out the same — the same text, or values that
+format to the same text — share one call, and every one of them gets its
+answer. A column of support tickets, log lines or product reviews with
+many repeats costs only its distinct texts. The
+[per-run log line](logging.md) says how many there were.
+
 ## Concurrency and stopping early
 
-Rows are worked through by `max_concurrency` workers (from the client's
-config), so at most that many rows are in progress, and memory doesn't grow
-with the size of the frame. Results keep the rows' order whatever order
-the answers arrive in. The client's rate limits apply across all of them.
+Distinct prompts are worked through by `max_concurrency` workers (from
+the client's config), so at most that many are in progress, and memory
+doesn't grow with the size of the frame. Results keep the rows' order
+whatever order the answers arrive in. The client's rate limits apply
+across all of them.
 
-When a row fails (`ExtractionError` under `RAISE`, or `LLMError`), no new
-row is started; rows already in flight finish, then the first error is
-raised. The rows after it are never sent, so a run that is going to fail
-stops spending on calls whose results would be thrown away. A warning
-says how many rows were not started.
+When a call fails (`ExtractionError` under `RAISE`, or `LLMError`), no
+new one is started; calls already in flight finish, then the first error
+is raised. The texts after it are never sent, so a run that is going to
+fail stops spending on calls whose results would be thrown away. A
+warning names the first row with the failing text and says how many
+distinct texts were not started.
 
 ## Sync or async
 

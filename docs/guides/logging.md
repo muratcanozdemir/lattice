@@ -18,9 +18,10 @@ logging.getLogger("lattice").setLevel(logging.INFO)   # or DEBUG for everything
 | WARNING | `lattice.client` | each retry: `attempt 1 of 4 failed (HTTP 503): retrying in 1.0s`, with `as the server asked` when it followed `Retry-After` |
 | WARNING | `lattice.client` | a request needing more tokens or requests than the whole per-minute limit, sent without throttling |
 | WARNING | `lattice.client` | a client reused after its event loop ended without `aclose()`, whose old connections couldn't be closed |
-| WARNING | `lattice.polars_ext` | a `semantic_extract` run stopping after a failed row, with how many rows were never started |
+| WARNING | `lattice.polars_ext` | a `semantic_extract` run stopping after a failed call, naming the first row with that text and how many distinct texts were never started; a `semantic_embed` run stopping after a failed request, with how many requests were never started |
 | INFO | `lattice.extract` | `extract` returning `None` under `FailureMode.NONE` |
-| INFO | `lattice.polars_ext` | each `semantic_extract` run: rows, extracted, null input, without a valid answer |
+| INFO | `lattice.polars_ext` | each `semantic_extract` run: rows, distinct texts, extracted, null input, without a valid answer |
+| INFO | `lattice.polars_ext` | each `semantic_embed` run: rows, distinct texts embedded, requests, null input |
 | DEBUG | `lattice.client` | each wait for rate-limit capacity |
 | DEBUG | `lattice.extract` | each answer that failed validation, with the first line of the error |
 

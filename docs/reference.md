@@ -23,6 +23,8 @@ A frozen dataclass. Invalid values raise `ValueError` when it is made.
 | `backoff_base_seconds` | `float` | `1.0` | ≥ 0 |
 | `max_retry_after_seconds` | `float` | `60.0` | ≥ 0 |
 | `price_per_1k` | `tuple[float, float] \| None` | `None` | both ≥ 0 |
+| `embedding_model` | `str` | `""` | |
+| `embedding_price_per_1k` | `float \| None` | `None` | ≥ 0 |
 
 See [The client](guides/client.md#configuration).
 
@@ -31,6 +33,7 @@ See [The client](guides/client.md#configuration).
 | | |
 |---|---|
 | `await acomplete(messages, *, temperature=0.0, max_tokens=None, response_format=None, extra_body=None) -> ChatResult` | one chat completion, rate-limited and retried. `messages`: `Sequence[Mapping[str, Any]]`. Raises `LLMError`. |
+| `await aembed(texts, *, model=None, dimensions=None, extra_body=None) -> EmbeddingResult` | one embeddings request for a list of strings. Raises `LLMError`; `TypeError` for non-string texts; `ValueError` for `dimensions` < 1. |
 | `await aclose()` | closes the connections; the client stays usable. Safe to call twice. |
 | `async with LLMClient(...) as client:` | calls `aclose()` on exit |
 | `config` | the `ClientConfig` |
@@ -46,6 +49,15 @@ the first is still running. See [Lifecycle](guides/client.md#lifecycle-async-wit
 | `text` | `str` | the first choice's message content; `""` if there is none |
 | `usage` | `Usage` | |
 | `model` | `str` | the response's `model`, else `config.model` |
+| `raw` | `dict[str, Any]` | the parsed response body |
+
+### `EmbeddingResult`
+
+| Field | Type | |
+|---|---|---|
+| `vectors` | `list[list[float]]` | one per input text, in input order |
+| `usage` | `Usage` | `completion_tokens` is always 0 |
+| `model` | `str` | the response's `model`, else the model asked for |
 | `raw` | `dict[str, Any]` | the parsed response body |
 
 ### `Usage`
@@ -89,12 +101,12 @@ and `last_error: str` (why it failed to parse or validate).
 
 Sync: runs `asyncio.run`, and closes the client's connections at the end.
 Returns `df` with `output_column` added (or replaced) as a struct of
-`schema`'s fields.
+`schema`'s fields. Rows with the same prompt share one call.
 
 | Raises | When |
 |---|---|
 | `ValueError` | `prompt_template` isn't a valid template with `{text}` as its only field |
-| `NotImplementedError` | `schema` has a field that isn't `str`, `int`, `float`, `bool`, or one of those `\| None` |
+| `NotImplementedError` | `schema` has a field with no Polars type: a union of several types, a dict, a tuple, a `Literal`/`Enum` of mixed value types, or a model containing itself. See [Schemas](guides/dataframes.md#schemas). |
 | `polars.exceptions.ColumnNotFoundError` | `text_column` isn't in `df` |
 | `ExtractionError` | a row had no valid answer, under `FailureMode.RAISE` |
 | `LLMError` | the endpoint failed for a row |
@@ -103,6 +115,20 @@ Returns `df` with `output_column` added (or replaced) as a struct of
 See [DataFrames](guides/dataframes.md).
 
 ### `semantic_extract_async(...)`
+
+The same parameters, result and errors, as a coroutine. It leaves the
+client open.
+
+### `semantic_embed(df, *, text_column, output_column, client, batch_size=64, model=None, dimensions=None) -> pl.DataFrame`
+
+Sync, like `semantic_extract`. Returns `df` with `output_column` added (or
+replaced) as `List(Float64)` vectors; null for null text. Each distinct
+text is embedded once, `batch_size` texts a request. Raises `ValueError`
+for `batch_size` < 1, `ColumnNotFoundError`, `LLMError`, and
+`RuntimeError` inside a running event loop. See
+[Computing embeddings](guides/similarity-joins.md#computing-embeddings-semantic_embed).
+
+### `semantic_embed_async(...)`
 
 The same parameters, result and errors, as a coroutine. It leaves the
 client open.

@@ -1,11 +1,16 @@
+from __future__ import annotations
+
 import asyncio
+import enum
 import json
+import logging
+from typing import Annotated, Literal
 
 import httpx
 import polars as pl
 import pytest
 import respx
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from lattice import ClientConfig, ExtractionError, FailureMode, LLMClient, LLMError
 from lattice.polars_ext import semantic_extract, semantic_extract_async
@@ -483,43 +488,27 @@ async def test_all_supported_types_round_trip_including_nulls():
     assert result["out"].to_list() == [payload]
 
 
-class Inner(BaseModel):
-    x: int
-
-
-class WithList(BaseModel):
-    tags: list[str]
-
-
-class WithNested(BaseModel):
-    inner: Inner
-
-
 class WithUnion(BaseModel):
     v: int | str
 
 
-class WithOptionalList(BaseModel):
-    v: list[int] | None
-
-
-@pytest.mark.parametrize("schema", [WithList, WithNested, WithUnion, WithOptionalList])
-def test_unsupported_schemas_raise_not_implemented(schema):
-    from lattice.polars_ext import _struct_dtype
-
-    with pytest.raises(NotImplementedError, match="flat schemas"):
-        _struct_dtype(schema)
-
-
 @pytest.mark.asyncio
-async def test_unsupported_schema_fails_after_extraction_not_silently():
+async def test_unsupported_schema_fails_before_any_call():
     df = pl.DataFrame({"text": ["x"]})
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=_chat_response('{"tags": ["a"]}'))
-
-    with pytest.raises(NotImplementedError):
-        await _run(df, handler=handler, schema=WithList)
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        route = mock.post("/v1/chat/completions").mock(side_effect=_echo_handler)
+        async with LLMClient(_config()) as client:
+            with pytest.raises(NotImplementedError, match="unions of several types"):
+                await semantic_extract_async(
+                    df,
+                    text_column="text",
+                    output_column="out",
+                    client=client,
+                    schema=WithUnion,
+                    prompt_template="{text}",
+                    failure_mode=FailureMode.RAISE,
+                )
+    assert route.call_count == 0
 
 
 # --- bounded workers ----------------------------------------------------
@@ -645,7 +634,7 @@ async def test_none_mode_degrades_every_failing_row_and_keeps_going():
     outcome, route = await _run_with(
         df, _good_unless_bad, max_concurrency=1, failure_mode=FailureMode.NONE
     )
-    assert route.call_count == 4
+    assert route.call_count == 3  # the two "bad" rows share one call
     assert outcome["out"].struct.field("label").to_list() == [None, "pos", None, "pos"]
 
 
@@ -655,3 +644,203 @@ async def test_more_workers_than_rows_is_fine():
     outcome, route = await _run_with(df, _good_unless_bad, max_concurrency=16)
     assert outcome.height == 1
     assert route.call_count == 1
+
+
+# --- richer schemas -----------------------------------------------------
+
+
+class Colour(enum.StrEnum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class Level(enum.IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+class Weight(enum.Enum):
+    WHOLE = 1
+    HALF = 0.5
+
+
+class Inner(BaseModel):
+    x: int
+    tags: list[str]
+
+
+class Rich(BaseModel):
+    tags: list[str]
+    scores: list[float] | None
+    inner: Inner
+    maybe_inner: Inner | None
+    items: list[Inner]
+    priority: Literal["low", "high"]
+    colour: Colour
+    level: Level
+    flag: Literal[True, False]
+    weight: Weight
+    bounded: Annotated[int, Field(ge=0)]
+    counts: list[Annotated[int, Field(ge=0)]]
+    matrix: list[list[int]]
+
+
+RICH_DTYPE = pl.Struct(
+    {
+        "tags": pl.List(pl.Utf8),
+        "scores": pl.List(pl.Float64),
+        "inner": pl.Struct({"x": pl.Int64, "tags": pl.List(pl.Utf8)}),
+        "maybe_inner": pl.Struct({"x": pl.Int64, "tags": pl.List(pl.Utf8)}),
+        "items": pl.List(pl.Struct({"x": pl.Int64, "tags": pl.List(pl.Utf8)})),
+        "priority": pl.Utf8,
+        "colour": pl.Utf8,
+        "level": pl.Int64,
+        "flag": pl.Boolean,
+        "weight": pl.Float64,
+        "bounded": pl.Int64,
+        "counts": pl.List(pl.Int64),
+        "matrix": pl.List(pl.List(pl.Int64)),
+    }
+)
+
+RICH_ANSWER = {
+    "tags": ["a", "b"],
+    "scores": None,
+    "inner": {"x": 1, "tags": []},
+    "maybe_inner": None,
+    "items": [{"x": 2, "tags": ["c"]}, {"x": 3, "tags": []}],
+    "priority": "high",
+    "colour": "blue",
+    "level": 2,
+    "flag": True,
+    "weight": 0.5,
+    "bounded": 7,
+    "counts": [0, 3],
+    "matrix": [[1, 2], [3]],
+}
+
+
+def test_rich_schemas_map_to_nested_polars_types():
+    from lattice.polars_ext import _struct_dtype
+
+    assert _struct_dtype(Rich) == RICH_DTYPE
+
+
+@pytest.mark.asyncio
+async def test_rich_schema_values_round_trip_into_the_column():
+    df = pl.DataFrame({"text": ["x", None]})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_response(json.dumps(RICH_ANSWER)))
+
+    result, _ = await _run(df, handler=handler, schema=Rich)
+    assert result.schema["out"] == RICH_DTYPE
+    # a null text gets a struct whose fields are all null, as for flat schemas
+    assert result["out"].to_list() == [RICH_ANSWER, dict.fromkeys(RICH_ANSWER)]
+    # nested fields are ordinary Polars data
+    assert result["out"].struct.field("items").list.len().to_list() == [2, None]
+
+
+class SelfReferencing(BaseModel):
+    name: str
+    children: list[SelfReferencing]
+
+
+class MixedLiteral(BaseModel):
+    v: Literal["a", 1]
+
+
+class MixedEnum(enum.Enum):
+    A = "a"
+    B = 2
+
+
+class WithMixedEnum(BaseModel):
+    v: MixedEnum
+
+
+class WithDict(BaseModel):
+    v: dict[str, int]
+
+
+class WithBareList(BaseModel):
+    v: list  # type: ignore[type-arg]
+
+
+class WithTuple(BaseModel):
+    v: tuple[int, int]
+
+
+@pytest.mark.parametrize(
+    ("schema", "message"),
+    [
+        (WithUnion, "unions of several types"),
+        (WithDict, "Dicts"),
+        (WithBareList, "needs its item type"),
+        (WithTuple, "tuple"),
+        (MixedLiteral, "values of types"),
+        (WithMixedEnum, "values of types"),
+        (SelfReferencing, "contains itself"),
+    ],
+    ids=lambda v: v.__name__ if isinstance(v, type) else None,
+)
+def test_schemas_without_a_polars_type_raise_not_implemented(schema, message):
+    from lattice.polars_ext import _struct_dtype
+
+    with pytest.raises(NotImplementedError, match=message):
+        _struct_dtype(schema)
+
+
+# --- each distinct text is asked once -----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_repeated_texts_share_one_call_and_every_row_gets_the_answer():
+    df = pl.DataFrame({"text": ["a", "b", "a", None, "a", "b"]})
+    result, route = await _run(df)
+    assert sorted(_prompt_of(c.request) for c in route.calls) == ["a", "b"]
+    assert result["out"].struct.field("label").to_list() == [
+        "a",
+        "b",
+        "a",
+        None,
+        "a",
+        "b",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rows_are_deduplicated_by_prompt_so_equal_values_of_any_type_share():
+    # 1 and "1" format to the same prompt: one call
+    df = pl.DataFrame({"n": [1, 2, 1]})
+    result, route = await _run(df, text_column="n", prompt_template="n={text}")
+    assert route.call_count == 2
+    assert result["out"].struct.field("label").to_list() == ["n=1", "n=2", "n=1"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_repeated_text_names_its_first_row(caplog):
+    caplog.set_level(logging.WARNING, logger="lattice")
+    df = pl.DataFrame({"text": ["a", "bad", "bad", "b"]})
+    outcome, route = await _run_with(df, _good_unless_bad, max_concurrency=1)
+    assert isinstance(outcome, ExtractionError)
+    assert [_prompt_of(c.request) for c in route.calls] == ["a", "bad"]
+    assert "row 1 failed (ExtractionError): stopping, 1 of 3 distinct texts" in (
+        caplog.text
+    )
+
+
+@pytest.mark.asyncio
+async def test_when_two_rows_fail_at_once_the_first_failure_is_raised(caplog):
+    caplog.set_level(logging.WARNING, logger="lattice")
+
+    async def slow_failure(request: httpx.Request) -> httpx.Response:
+        # long enough for both workers to have a request in flight
+        await asyncio.sleep(0.02)
+        return httpx.Response(400)
+
+    df = pl.DataFrame({"text": ["bad-1", "bad-2", "a"]})
+    outcome, route = await _run_with(df, slow_failure, max_concurrency=2)
+    assert isinstance(outcome, LLMError)
+    assert route.call_count == 2  # both in flight, the third never started
+    assert caplog.text.count("stopping") == 1  # only the first is logged
