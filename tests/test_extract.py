@@ -258,6 +258,7 @@ async def _extract(responses, **kwargs):
     with respx.mock(base_url=BASE) as mock:
         route = mock.post("/v1/chat/completions").mock(side_effect=responses)
         async with LLMClient(_config()) as client:
+            outcome: Preference | Exception | None
             try:
                 outcome = await extract(
                     client, prompt="the prompt", schema=Preference, **kwargs

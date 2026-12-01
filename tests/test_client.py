@@ -1,13 +1,15 @@
 import asyncio
+import dataclasses
 import json
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from typing import Any
 
 import httpx
 import pytest
 import respx
 
-from lattice import ClientConfig, LLMClient, LLMError, MetricsCollector
+from lattice import ChatResult, ClientConfig, LLMClient, LLMError, MetricsCollector
 from lattice.client import _estimate_tokens, _TokenBucket
 
 
@@ -300,16 +302,18 @@ async def test_concurrency_bound_is_respected():
 BASE = "http://localhost:8080"
 
 
-def _config(**overrides) -> ClientConfig:
-    values = dict(
-        base_url=BASE,
-        model="test-model",
-        rpm=10_000,
-        tpm=10_000_000,
-        backoff_base_seconds=0.0,
+def _config(**overrides: Any) -> ClientConfig:
+    # replace() builds a new ClientConfig, so its validation still runs
+    return dataclasses.replace(
+        ClientConfig(
+            base_url=BASE,
+            model="test-model",
+            rpm=10_000,
+            tpm=10_000_000,
+            backoff_base_seconds=0.0,
+        ),
+        **overrides,
     )
-    values.update(overrides)
-    return ClientConfig(**values)
 
 
 async def _complete_once(response: httpx.Response, **config_overrides):
@@ -319,6 +323,7 @@ async def _complete_once(response: httpx.Response, **config_overrides):
     with respx.mock(base_url=BASE) as mock:
         route = mock.post("/v1/chat/completions").mock(return_value=response)
         async with LLMClient(_config(**config_overrides), metrics=metrics) as client:
+            outcome: ChatResult | Exception
             try:
                 outcome = await client.acomplete([{"role": "user", "content": "hi"}])
             except Exception as exc:
@@ -770,6 +775,7 @@ async def _sleeps_for(responses, monkeypatch, **config_overrides):
     with respx.mock(base_url=BASE) as mock:
         route = mock.post("/v1/chat/completions").mock(side_effect=responses)
         async with LLMClient(_config(**config_overrides)) as client:
+            outcome: ChatResult | Exception
             try:
                 outcome = await client.acomplete([{"role": "user", "content": "hi"}])
             except Exception as exc:

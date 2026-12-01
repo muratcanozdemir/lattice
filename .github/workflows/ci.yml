@@ -46,6 +46,9 @@ jobs:
       - name: mypy --strict
         run: uv run --no-sync mypy --strict src/lattice
 
+      - name: mypy on the tests (bodies checked, annotations not required)
+        run: uv run --no-sync mypy --check-untyped-defs tests
+
       - name: pytest (coverage floor 99%)
         run: uv run --no-sync pytest -v --cov-fail-under=99
 

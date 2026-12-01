@@ -1,6 +1,8 @@
 """What lattice logs, at which level, under the `lattice.*` loggers."""
 
+import dataclasses
 import logging
+from typing import Any
 
 import httpx
 import polars as pl
@@ -31,16 +33,18 @@ def _chat(content: str) -> dict:
     }
 
 
-def _config(**overrides) -> ClientConfig:
-    values = dict(
-        base_url=BASE,
-        model="m",
-        rpm=10_000,
-        tpm=10_000_000,
-        backoff_base_seconds=0.0,
+def _config(**overrides: Any) -> ClientConfig:
+    # replace() builds a new ClientConfig, so its validation still runs
+    return dataclasses.replace(
+        ClientConfig(
+            base_url=BASE,
+            model="m",
+            rpm=10_000,
+            tpm=10_000_000,
+            backoff_base_seconds=0.0,
+        ),
+        **overrides,
     )
-    values.update(overrides)
-    return ClientConfig(**values)
 
 
 def _records(caplog, logger: str, level: int) -> list[str]:
