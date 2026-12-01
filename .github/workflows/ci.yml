@@ -46,10 +46,10 @@ jobs:
       - name: mypy --strict
         run: uv run --no-sync mypy --strict src/lattice
 
-      - name: pytest
-        run: uv run --no-sync pytest -v
+      - name: pytest (coverage floor 99%)
+        run: uv run --no-sync pytest -v --cov-fail-under=99
 
-  format:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,6 +66,9 @@ jobs:
 
       - name: Sync dependencies (dev group, lockfile must be current)
         run: uv sync --locked --group dev
+
+      - name: ruff
+        run: uv run --no-sync ruff check --output-format=github src tests
 
       - name: Check formatting
         run: uv run --no-sync black --check --target-version py311 src/lattice tests

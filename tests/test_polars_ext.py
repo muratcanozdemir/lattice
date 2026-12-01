@@ -1,6 +1,5 @@
 import asyncio
 import json
-from typing import Optional
 
 import httpx
 import polars as pl
@@ -454,7 +453,7 @@ class AllTypes(BaseModel):
     f: float
     b: bool
     oi: int | None
-    of: Optional[float]
+    of: float | None
 
 
 def test_struct_dtype_maps_every_supported_type():

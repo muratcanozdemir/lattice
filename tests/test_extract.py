@@ -262,7 +262,7 @@ async def _extract(responses, **kwargs):
                 outcome = await extract(
                     client, prompt="the prompt", schema=Preference, **kwargs
                 )
-            except Exception as exc:  # noqa: BLE001 - returned for the test to inspect
+            except Exception as exc:
                 outcome = exc
     return outcome, route
 
@@ -299,7 +299,7 @@ def test_parse_accepts_bare_and_fenced_json(text):
 
 
 @pytest.mark.parametrize(
-    "text, error",
+    ("text", "error"),
     [
         ("", json.JSONDecodeError),
         ("```json\n```", json.JSONDecodeError),

@@ -26,7 +26,47 @@ include = ["src/lattice", "tests", "README.md", "LICENSE", "uv.lock"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+addopts = ["--cov=lattice", "--cov-branch", "--cov-report=term-missing:skip-covered"]
+# Any warning fails the run, so a new one is noticed rather than scrolled past.
+filterwarnings = [
+    "error",
+    # anyio's pytest plugin (via httpx) still imports a pytest alias deprecated in pytest 9
+    "ignore:_pytest.python.CallSpec2 has been renamed:DeprecationWarning",
+]
+
+[tool.coverage.run]
+source = ["lattice"]
+branch = true
+
+[tool.coverage.report]
+# The floor (--cov-fail-under) is enforced by CI on the full run only, so
+# running a single test file locally doesn't fail on total coverage.
+show_missing = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88  # black's
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W",  # pycodestyle, pyflakes
+    "B",            # bugbear
+    "UP",           # pyupgrade
+    "SIM",          # simplify
+    "RUF",          # ruff's own
+    "PT",           # pytest style
+    "ASYNC",        # asyncio pitfalls
+    "PERF",         # performance anti-patterns
+    "I",            # import order
+]
+ignore = [
+    "E501",  # black decides line length; long strings and comments are its call
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["lattice"]
 
 [dependency-groups]
 dev = [
@@ -35,4 +75,6 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "respx>=0.21",  # mock httpx at the transport layer, no live API calls in CI
     "black>=26.10.1",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
 ]

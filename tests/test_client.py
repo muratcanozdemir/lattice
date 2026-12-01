@@ -320,7 +320,7 @@ async def _complete_once(response: httpx.Response, **config_overrides):
         async with LLMClient(_config(**config_overrides), metrics=metrics) as client:
             try:
                 outcome = await client.acomplete([{"role": "user", "content": "hi"}])
-            except Exception as exc:  # noqa: BLE001 - returned for the test to inspect
+            except Exception as exc:
                 outcome = exc
     return outcome, metrics.metrics, route
 
@@ -654,7 +654,7 @@ async def test_tpm_reservation_is_kept_when_usage_is_unreported():
 
 
 @pytest.mark.parametrize(
-    "text, expected",
+    ("text", "expected"),
     [("", 1), ("abc", 1), ("abcd", 1), ("a" * 8, 2), ("a" * 4001, 1000)],
 )
 def test_estimate_tokens_is_chars_over_four_with_a_floor_of_one(text, expected):
@@ -711,7 +711,7 @@ def test_token_bucket_refill_never_exceeds_capacity(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "overrides, match",
+    ("overrides", "match"),
     [
         (dict(base_url=""), "base_url"),
         (dict(rpm=0), "rpm"),
@@ -771,7 +771,7 @@ async def _sleeps_for(responses, monkeypatch, **config_overrides):
         async with LLMClient(_config(**config_overrides)) as client:
             try:
                 outcome = await client.acomplete([{"role": "user", "content": "hi"}])
-            except Exception as exc:  # noqa: BLE001 - returned for the test to inspect
+            except Exception as exc:
                 outcome = exc
     return outcome, sleeps, route
 
@@ -848,7 +848,8 @@ async def test_retry_after_beyond_the_cap_fails_without_waiting(monkeypatch):
         max_retry_after_seconds=60,
     )
     assert isinstance(outcome, LLMError)
-    assert "3600" in str(outcome) and "max_retry_after_seconds=60" in str(outcome)
+    assert "3600" in str(outcome)
+    assert "max_retry_after_seconds=60" in str(outcome)
     assert sleeps == []
     assert route.call_count == 1
 
@@ -916,3 +917,19 @@ async def test_retry_after_over_the_cap_counts_as_a_failed_call(monkeypatch):
 def test_config_rejects_a_negative_retry_after_cap():
     with pytest.raises(ValueError, match="max_retry_after_seconds"):
         _config(max_retry_after_seconds=-1)
+
+
+@pytest.mark.asyncio
+async def test_retry_after_date_without_a_timezone_is_read_as_utc(monkeypatch):
+    # "-0000" makes parsedate_to_datetime return a naive datetime
+    when = (datetime.now(UTC) + timedelta(seconds=20)).strftime(
+        "%a, %d %b %Y %H:%M:%S -0000"
+    )
+    _, sleeps, _ = await _sleeps_for(
+        [
+            httpx.Response(429, headers={"Retry-After": when}),
+            httpx.Response(200, json=_completion_response()),
+        ],
+        monkeypatch,
+    )
+    assert 18 <= sleeps[0] <= 20

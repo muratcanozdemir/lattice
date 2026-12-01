@@ -1,10 +1,11 @@
 import json
 import os
+import stat
 from datetime import UTC, datetime, timedelta, timezone
 
 import polars as pl
-import pytest
 import polars.testing as plt
+import pytest
 
 from lattice import list_snapshots, read_latest, rollback, write_snapshot
 
@@ -51,7 +52,7 @@ def test_rollback_repoints_latest_without_deleting_history(tmp_path):
 def test_rollback_to_unknown_snapshot_raises(tmp_path):
     df = pl.DataFrame({"a": [1]})
     write_snapshot(df, table="t1", root=tmp_path)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="not a known snapshot"):
         rollback("t1", root=tmp_path, to_snapshot="nonexistent.parquet")
 
 
@@ -363,8 +364,44 @@ def test_failed_rollback_keeps_the_manifest(tmp_path, monkeypatch):
         raise OSError("read-only")
 
     monkeypatch.setattr("lattice.snapshot.os.replace", failing_replace)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="read-only"):
         rollback("t", root=tmp_path, to_snapshot=first)
     monkeypatch.undo()
     assert read_latest("t", root=tmp_path)["a"].to_list() == [2]
     assert _leftovers(tmp_path) == []
+
+
+def test_write_succeeds_where_directories_cannot_be_opened(tmp_path, monkeypatch):
+    """Some platforms can't open a directory to fsync it; the rename is
+    still done, just not made durable that way."""
+    real_open = os.open
+
+    def no_directories(path, flags, *args, **kwargs):
+        if os.path.isdir(path):
+            raise PermissionError("cannot open a directory")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr("lattice.snapshot.os.open", no_directories)
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path)
+    assert read_latest("t", root=tmp_path)["a"].to_list() == [1]
+
+
+def test_write_succeeds_where_directories_cannot_be_fsynced(tmp_path, monkeypatch):
+    real_fsync = os.fsync
+    closed: list[int] = []
+    real_close = os.close
+
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("fsync not supported on directories")
+        return real_fsync(fd)
+
+    def close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr("lattice.snapshot.os.fsync", fsync)
+    monkeypatch.setattr("lattice.snapshot.os.close", close)
+    write_snapshot(pl.DataFrame({"a": [1]}), table="t", root=tmp_path)
+    assert read_latest("t", root=tmp_path)["a"].to_list() == [1]
+    assert closed  # the directory descriptor is closed even when fsync fails
