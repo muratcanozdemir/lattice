@@ -121,12 +121,12 @@ same tag again:
 
 <!-- docs-test: skip -->
 ```bash
-gh workflow run release-please.yml --ref main -f tag=v0.1.0
+gh workflow run release-please.yml --ref main -f tag=vX.Y.Z   # the failed release's tag
 ```
 
 To check that a download was built by this repository's release workflow:
 
 <!-- docs-test: skip -->
 ```bash
-gh attestation verify lattice_polars-0.1.0-py3-none-any.whl --repo muratcanozdemir/lattice
+gh attestation verify lattice_polars-X.Y.Z-py3-none-any.whl --repo muratcanozdemir/lattice
 ```
