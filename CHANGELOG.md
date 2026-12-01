@@ -7,14 +7,8 @@
 
 * **client:** embeddings with aembed() and semantic_embed() ([31508e5](https://github.com/muratcanozdemir/lattice/commit/31508e534cbf91f2f9bbbf1c3a3287a69d63a088))
 * **client:** learn the token estimate from reported usage ([31508e5](https://github.com/muratcanozdemir/lattice/commit/31508e534cbf91f2f9bbbf1c3a3287a69d63a088))
-* dedupe semantic_extract, embeddings (aembed, semantic_embed), nested schemas, learned token estimate ([ff36824](https://github.com/muratcanozdemir/lattice/commit/ff36824511ef458e5c9ffaf0701e1d6f0e9ff5f3))
 * **polars_ext:** ask the model once per distinct text ([31508e5](https://github.com/muratcanozdemir/lattice/commit/31508e534cbf91f2f9bbbf1c3a3287a69d63a088))
 * **polars_ext:** map nested schemas to nested Polars types ([31508e5](https://github.com/muratcanozdemir/lattice/commit/31508e534cbf91f2f9bbbf1c3a3287a69d63a088))
-
-
-### Bug Fixes
-
-* **client:** learn the token estimate only from prompts of 400+ chars ([540d7ea](https://github.com/muratcanozdemir/lattice/commit/540d7eaf66fc7b53ff525a35c9e05528607cc659))
 
 
 ### Documentation
