@@ -95,8 +95,10 @@ cover it.
   reservation back.
 - **The estimate learns.** It starts at 4 characters a token, and each
   response's reported `prompt_tokens` moves it towards the real ratio for
-  your model and your text (code, JSON and many non-English languages run
-  at 2–3). So the reservations, and the waits they cause, get more
+  your model and your text (measured with Qwen2.5: English prose 5.4,
+  Turkish 3.2, JSON 1.8). Only prompts of 400 characters or more count:
+  in shorter ones the chat template's own tokens (29 for Qwen2.5)
+  outweigh the text. So the reservations, and the waits they cause, get more
   accurate over the first few calls. Servers that don't report usage leave
   it at 4.
 - A single request bigger than the whole `tpm` limit is sent without

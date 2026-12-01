@@ -15,9 +15,10 @@ Token-per-minute accounting is necessarily approximate before a response
 arrives: prompt tokens are estimated from the prompt's length and reserved
 up front, then the bucket is reconciled against actual usage once the
 response lands. The estimate starts at 4 characters per token and learns
-the real ratio from the prompt token counts the server reports, so it
-follows the model's tokenizer and the text (code, non-English text and
-JSON run well under 4). It is not exact, and is not meant to be. A call
+the real ratio from the prompt token counts the server reports for
+prompts of 400 characters or more (shorter ones are dominated by the chat
+template's own tokens), so it follows the model's tokenizer and the text
+(code, non-English text and JSON run well under 4). It is not exact, and is not meant to be. A call
 that fails without a completion gives its whole reservation back.
 """
 
@@ -82,6 +83,11 @@ _MAX_CHARS_PER_TOKEN = 10.0
 # How far one response moves the learned ratio: enough to adapt within a
 # few calls, little enough that one odd prompt doesn't swing it.
 _LEARNING_RATE = 0.3
+# Only prompts at least this long teach the ratio. prompt_tokens includes
+# the chat template (Qwen2.5's adds 29 tokens to every call), which swamps
+# a short prompt: 7 characters measured as 0.22 characters a token, and a
+# run of short prompts would leave long ones reserving 10x their tokens.
+_MIN_LEARNING_CHARS = 400
 
 
 def _estimate_tokens(
@@ -251,7 +257,7 @@ class LLMClient:
 
     def _learn_chars_per_token(self, chars: int, prompt_tokens: int) -> None:
         """Move the estimate towards a prompt's actual characters per token."""
-        if chars <= 0 or prompt_tokens <= 0:
+        if chars < _MIN_LEARNING_CHARS or prompt_tokens <= 0:
             return
         observed = min(
             _MAX_CHARS_PER_TOKEN, max(_MIN_CHARS_PER_TOKEN, chars / prompt_tokens)

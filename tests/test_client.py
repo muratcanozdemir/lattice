@@ -1185,6 +1185,18 @@ async def test_one_response_moves_the_estimate_only_part_of_the_way():
 
 
 @pytest.mark.asyncio
+async def test_short_prompts_dominated_by_the_chat_template_teach_nothing():
+    # a 7-character prompt that costs 32 tokens is mostly template overhead
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(return_value=_usage_response(32))
+        async with LLMClient(_config()) as client:
+            for _ in range(10):
+                await client.acomplete([{"role": "user", "content": "Say hi."}])
+                await client.acomplete([{"role": "user", "content": "x" * 399}])
+            assert client._chars_per_token == 4.0
+
+
+@pytest.mark.asyncio
 async def test_missing_prompt_token_counts_leave_the_estimate_alone():
     with respx.mock(base_url=BASE) as mock:
         mock.post("/v1/chat/completions").mock(return_value=_usage_response(0))
