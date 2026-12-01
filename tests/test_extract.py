@@ -150,6 +150,27 @@ async def test_extract_graceful_degradation_returns_none():
 
 
 @pytest.mark.asyncio
+async def test_extract_treats_null_content_as_a_validation_failure():
+    with respx.mock(base_url="http://localhost:8080") as mock:
+        response = _chat_response("")
+        response["choices"][0]["message"]["content"] = None
+        route = mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=response)
+        )
+        config = ClientConfig(base_url="http://localhost:8080", model="test-model")
+        async with LLMClient(config) as client:
+            result = await extract(
+                client,
+                prompt="x",
+                schema=Preference,
+                failure_mode=FailureMode.NONE,
+                max_validation_retries=1,
+            )
+            assert result is None
+            assert route.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_extract_includes_system_prompt_as_first_message():
     captured: list[dict] = []
 
