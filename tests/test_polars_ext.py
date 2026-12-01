@@ -1,4 +1,6 @@
 import asyncio
+import json
+from typing import Optional
 
 import httpx
 import polars as pl
@@ -6,7 +8,7 @@ import pytest
 import respx
 from pydantic import BaseModel
 
-from lattice import ClientConfig, ExtractionError, FailureMode, LLMClient
+from lattice import ClientConfig, ExtractionError, FailureMode, LLMClient, LLMError
 from lattice.polars_ext import semantic_extract, semantic_extract_async
 
 
@@ -231,3 +233,291 @@ def test_unsupported_field_type_raises_not_implemented() -> None:
 
     with pytest.raises(NotImplementedError):
         _struct_dtype(Nested)
+
+
+# --- edge cases ---------------------------------------------------------
+
+BASE = "http://localhost:8080"
+OK = '{"label": "pos", "confidence": 0.5}'
+
+
+def _config() -> ClientConfig:
+    return ClientConfig(
+        base_url=BASE, model="test-model", max_retries=0, rpm=10_000, tpm=10_000_000
+    )
+
+
+def _prompt_of(request: httpx.Request) -> str:
+    return json.loads(request.content)["messages"][-1]["content"]
+
+
+def _echo_handler(request: httpx.Request) -> httpx.Response:
+    """Answers with the prompt as the label, so each row's output can be
+    traced back to its input."""
+    label = _prompt_of(request)
+    return httpx.Response(
+        200, json=_chat_response(json.dumps({"label": label, "confidence": 1.0}))
+    )
+
+
+async def _run(df, handler=_echo_handler, **kwargs):
+    kwargs.setdefault("text_column", "text")
+    kwargs.setdefault("output_column", "out")
+    kwargs.setdefault("schema", Sentiment)
+    kwargs.setdefault("prompt_template", "{text}")
+    kwargs.setdefault("failure_mode", FailureMode.RAISE)
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        route = mock.post("/v1/chat/completions").mock(side_effect=handler)
+        async with LLMClient(_config()) as client:
+            result = await semantic_extract_async(df, client=client, **kwargs)
+    return result, route
+
+
+@pytest.mark.asyncio
+async def test_empty_frame_gets_an_empty_typed_column_and_no_calls():
+    df = pl.DataFrame({"text": []}, schema={"text": pl.Utf8})
+    result, route = await _run(df)
+    assert result.height == 0
+    assert result.schema["out"] == pl.Struct(
+        {"label": pl.Utf8, "confidence": pl.Float64}
+    )
+    assert route.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_null_text_rows_get_null_output_without_a_call():
+    df = pl.DataFrame({"text": ["a", None, "b", None]})
+    result, route = await _run(df)
+    assert route.call_count == 2
+    assert sorted(_prompt_of(c.request) for c in route.calls) == ["a", "b"]
+    labels = result["out"].struct.field("label").to_list()
+    assert labels == ["a", None, "b", None]
+
+
+@pytest.mark.asyncio
+async def test_all_null_text_column_makes_no_calls():
+    df = pl.DataFrame({"text": [None, None]}, schema={"text": pl.Utf8})
+    result, route = await _run(df)
+    assert route.call_count == 0
+    assert result["out"].struct.field("label").to_list() == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_results_stay_in_row_order_when_responses_arrive_out_of_order():
+    df = pl.DataFrame({"text": [f"row{i}" for i in range(8)]})
+
+    async def reversed_latency(request: httpx.Request) -> httpx.Response:
+        row = int(_prompt_of(request).removeprefix("row"))
+        await asyncio.sleep(0.005 * (8 - row))  # first row answers last
+        return _echo_handler(request)
+
+    result, _ = await _run(df, handler=reversed_latency)
+    labels = result["out"].struct.field("label").to_list()
+    assert labels == [f"row{i}" for i in range(8)]
+
+
+@pytest.mark.asyncio
+async def test_other_columns_are_preserved_untouched():
+    df = pl.DataFrame(
+        {"id": [3, 1, 2], "text": ["x", "y", "z"], "flag": [True, None, False]}
+    )
+    result, _ = await _run(df)
+    assert result.columns == ["id", "text", "flag", "out"]
+    assert result.select("id", "text", "flag").equals(df)
+
+
+@pytest.mark.asyncio
+async def test_output_column_with_an_existing_name_replaces_it():
+    df = pl.DataFrame({"text": ["a"], "out": [123]})
+    result, _ = await _run(df)
+    assert result.columns == ["text", "out"]
+    assert result["out"].struct.field("label").to_list() == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_output_can_overwrite_the_text_column_itself():
+    df = pl.DataFrame({"text": ["a", "b"]})
+    result, _ = await _run(df, output_column="text")
+    assert result.columns == ["text"]
+    assert result["text"].struct.field("label").to_list() == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_missing_text_column_raises_before_any_call():
+    df = pl.DataFrame({"body": ["a"]})
+    with pytest.raises(pl.exceptions.ColumnNotFoundError):
+        await _run(df)
+
+
+@pytest.mark.asyncio
+async def test_non_string_text_is_formatted_with_str():
+    df = pl.DataFrame({"text": [1, 22]})
+    result, _ = await _run(df, prompt_template="n={text}")
+    assert result["out"].struct.field("label").to_list() == ["n=1", "n=22"]
+
+
+@pytest.mark.asyncio
+async def test_braces_in_the_row_text_are_sent_literally():
+    df = pl.DataFrame({"text": ['{"a": {text}} {0}']})
+    result, _ = await _run(df)
+    assert result["out"].struct.field("label").to_list() == ['{"a": {text}} {0}']
+
+
+@pytest.mark.asyncio
+async def test_doubled_braces_in_the_template_are_literal():
+    df = pl.DataFrame({"text": ["hi"]})
+    result, _ = await _run(df, prompt_template='Reply like {{"label": ...}}: {text}')
+    assert result["out"].struct.field("label").to_list() == [
+        'Reply like {"label": ...}: hi'
+    ]
+
+
+@pytest.mark.asyncio
+async def test_text_can_appear_more_than_once_in_the_template():
+    df = pl.DataFrame({"text": ["x"]})
+    result, _ = await _run(df, prompt_template="{text}/{text}")
+    assert result["out"].struct.field("label").to_list() == ["x/x"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "template",
+    [
+        "no placeholder",
+        "{text} and {other}",
+        "{0}",
+        "{}",
+        '{"label": "x"} {text}',
+        "{text",
+        "text}",
+        "{text.upper}",
+    ],
+)
+async def test_bad_templates_are_rejected_before_any_call(template):
+    df = pl.DataFrame({"text": ["a", "b"]})
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        route = mock.post("/v1/chat/completions").mock(side_effect=_echo_handler)
+        async with LLMClient(_config()) as client:
+            with pytest.raises(ValueError, match="prompt_template"):
+                await semantic_extract_async(
+                    df,
+                    text_column="text",
+                    output_column="out",
+                    client=client,
+                    schema=Sentiment,
+                    prompt_template=template,
+                    failure_mode=FailureMode.RAISE,
+                )
+    assert route.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_system_prompt_is_sent_with_every_row():
+    df = pl.DataFrame({"text": ["a", "b"]})
+    _, route = await _run(df, system_prompt="classify")
+    for call in route.calls:
+        messages = json.loads(call.request.content)["messages"]
+        assert messages[0] == {"role": "system", "content": "classify"}
+
+
+@pytest.mark.asyncio
+async def test_mixed_success_and_degraded_rows_under_none_mode():
+    df = pl.DataFrame({"text": ["good", "bad", "good"]})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if _prompt_of(request) == "bad":
+            return httpx.Response(200, json=_chat_response("garbage"))
+        return httpx.Response(200, json=_chat_response(OK))
+
+    result, _ = await _run(
+        df, handler=handler, failure_mode=FailureMode.NONE, max_validation_retries=0
+    )
+    assert result["out"].struct.field("label").to_list() == ["pos", None, "pos"]
+
+
+@pytest.mark.asyncio
+async def test_raise_mode_surfaces_an_llm_error_from_any_row():
+    df = pl.DataFrame({"text": ["a", "b"]})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if _prompt_of(request) == "b":
+            return httpx.Response(400, json={})
+        return _echo_handler(request)
+
+    with pytest.raises(LLMError):
+        await _run(df, handler=handler)
+
+
+class AllTypes(BaseModel):
+    s: str
+    i: int
+    f: float
+    b: bool
+    oi: int | None
+    of: Optional[float]
+
+
+def test_struct_dtype_maps_every_supported_type():
+    from lattice.polars_ext import _struct_dtype
+
+    assert _struct_dtype(AllTypes) == pl.Struct(
+        {
+            "s": pl.Utf8,
+            "i": pl.Int64,
+            "f": pl.Float64,
+            "b": pl.Boolean,
+            "oi": pl.Int64,
+            "of": pl.Float64,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_all_supported_types_round_trip_including_nulls():
+    df = pl.DataFrame({"text": ["x"]})
+    payload = {"s": "a", "i": 2, "f": 0.5, "b": False, "oi": None, "of": None}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_response(json.dumps(payload)))
+
+    result, _ = await _run(df, handler=handler, schema=AllTypes)
+    assert result["out"].to_list() == [payload]
+
+
+class Inner(BaseModel):
+    x: int
+
+
+class WithList(BaseModel):
+    tags: list[str]
+
+
+class WithNested(BaseModel):
+    inner: Inner
+
+
+class WithUnion(BaseModel):
+    v: int | str
+
+
+class WithOptionalList(BaseModel):
+    v: list[int] | None
+
+
+@pytest.mark.parametrize("schema", [WithList, WithNested, WithUnion, WithOptionalList])
+def test_unsupported_schemas_raise_not_implemented(schema):
+    from lattice.polars_ext import _struct_dtype
+
+    with pytest.raises(NotImplementedError, match="flat schemas"):
+        _struct_dtype(schema)
+
+
+@pytest.mark.asyncio
+async def test_unsupported_schema_fails_after_extraction_not_silently():
+    df = pl.DataFrame({"text": ["x"]})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_response('{"tags": ["a"]}'))
+
+    with pytest.raises(NotImplementedError):
+        await _run(df, handler=handler, schema=WithList)

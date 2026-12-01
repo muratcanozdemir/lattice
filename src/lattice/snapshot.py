@@ -31,7 +31,24 @@ class SnapshotManifest:
     snapshots: list[str]
 
 
+def _check_table(table: str) -> None:
+    """A table is one directory directly under root: no path separators,
+    no '.'/'..', so a table name can never write or read outside root."""
+    if (
+        not table
+        or table in (".", "..")
+        or "/" in table
+        or "\\" in table
+        or "\0" in table
+    ):
+        raise ValueError(
+            f"table must be a plain directory name (no '/', '\\', '.', '..'), "
+            f"got {table!r}"
+        )
+
+
 def _manifest_path(root: Path, table: str) -> Path:
+    _check_table(table)
     return root / table / "manifest.json"
 
 
@@ -61,16 +78,31 @@ def write_snapshot(
     timestamp: datetime | None = None,
 ) -> Path:
     """Writes df as a new timestamped snapshot and points 'latest' at it.
-    Returns the path written."""
+    Returns the path written.
+
+    timestamp must be timezone-aware; it is stored as UTC. Raises
+    FileExistsError rather than overwrite a snapshot with the same
+    timestamp, since that would silently rewrite history.
+    """
+    _check_table(table)
     root = Path(root)
-    ts = timestamp or datetime.now(UTC)
+    if timestamp is None:
+        ts = datetime.now(UTC)
+    elif timestamp.tzinfo is None or timestamp.utcoffset() is None:
+        raise ValueError(
+            f"timestamp must be timezone-aware, got naive {timestamp.isoformat()}"
+        )
+    else:
+        ts = timestamp.astimezone(UTC)
     filename = f"{table}_{ts.strftime(_TIMESTAMP_FORMAT)}.parquet"
     table_dir = root / table
     table_dir.mkdir(parents=True, exist_ok=True)
     file_path = table_dir / filename
+    existing = _read_manifest(root, table)
+    if file_path.exists() or (existing and filename in existing.snapshots):
+        raise FileExistsError(f"snapshot {filename!r} of {table!r} already exists")
     df.write_parquet(file_path)
 
-    existing = _read_manifest(root, table)
     snapshots = existing.snapshots if existing else []
     snapshots.append(filename)
     _write_manifest(root, table, SnapshotManifest(latest=filename, snapshots=snapshots))

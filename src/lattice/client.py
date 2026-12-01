@@ -107,6 +107,30 @@ class ClientConfig:
     # USD per 1K tokens, (prompt, completion). None disables cost tracking.
     price_per_1k: tuple[float, float] | None = None
 
+    def __post_init__(self) -> None:
+        """Reject settings that would otherwise misbehave quietly:
+        max_concurrency=0 blocks every call forever, and rpm/tpm <= 0
+        would switch rate limiting off rather than mean "no requests"."""
+        if not self.base_url:
+            raise ValueError("base_url must not be empty")
+        for name in ("rpm", "tpm", "timeout_seconds"):
+            if not getattr(self, name) > 0:
+                raise ValueError(f"{name} must be > 0, got {getattr(self, name)}")
+        if self.max_concurrency < 1:
+            raise ValueError(
+                f"max_concurrency must be >= 1, got {self.max_concurrency}"
+            )
+        if self.max_retries < 0:
+            raise ValueError(f"max_retries must be >= 0, got {self.max_retries}")
+        if not self.backoff_base_seconds >= 0:
+            raise ValueError(
+                f"backoff_base_seconds must be >= 0, got {self.backoff_base_seconds}"
+            )
+        if self.price_per_1k is not None and not all(
+            price >= 0 for price in self.price_per_1k
+        ):
+            raise ValueError(f"price_per_1k must be >= 0, got {self.price_per_1k}")
+
 
 class LLMClient:
     """Async chat-completion client. One instance per provider/model."""
@@ -172,12 +196,13 @@ class LLMClient:
                     await self.metrics.record_failure()
                 raise
 
-        usage_raw = data.get("usage") or {}
-        usage = Usage(
-            prompt_tokens=usage_raw.get("prompt_tokens", 0),
-            completion_tokens=usage_raw.get("completion_tokens", 0),
-            total_tokens=usage_raw.get("total_tokens", 0),
-        )
+        try:
+            text, model, usage = self._parse_response(data)
+        except LLMError:
+            if self.metrics is not None:
+                await self.metrics.record_failure()
+            raise
+
         if self.config.price_per_1k is not None:
             p_price, c_price = self.config.price_per_1k
             usage.cost_usd = (
@@ -197,15 +222,34 @@ class LLMClient:
         actual = float(usage.total_tokens) if usage.total_tokens else reserved
         self._tpm_bucket.adjust(actual - reserved)
 
-        choice = data["choices"][0]["message"]
-        return ChatResult(
+        return ChatResult(text=text, usage=usage, model=model, raw=data)
+
+    def _parse_response(self, data: dict[str, Any]) -> tuple[str, str, Usage]:
+        """Pull text, model and usage out of a 200 response body.
+
+        Raises LLMError when the body isn't a chat completion (no choices,
+        no message, non-string content) rather than leaking KeyError or
+        IndexError. Missing or null usage counts are 0: usage is
+        informational, not a reason to fail the call.
+        """
+        try:
+            message = data["choices"][0]["message"]
             # `or`, not a .get() default: servers send "content": null for
             # refusals, tool-call-only turns and some truncated replies.
-            text=choice.get("content") or "",
-            usage=usage,
-            model=data.get("model", self.config.model),
-            raw=data,
+            text = message.get("content") or ""
+        except (KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise LLMError(
+                f"malformed chat completion response: {data!r:.200}"
+            ) from exc
+        if not isinstance(text, str):
+            raise LLMError(f"message content is not a string: {text!r:.200}")
+        usage_raw = data.get("usage") or {}
+        usage = Usage(
+            prompt_tokens=usage_raw.get("prompt_tokens") or 0,
+            completion_tokens=usage_raw.get("completion_tokens") or 0,
+            total_tokens=usage_raw.get("total_tokens") or 0,
         )
+        return text, data.get("model") or self.config.model, usage
 
     async def _request_with_retry(self, payload: dict[str, Any]) -> dict[str, Any]:
         last_exc: Exception | None = None
@@ -226,7 +270,16 @@ class LLMClient:
                         response=resp,
                     )
                 resp.raise_for_status()
-                result: dict[str, Any] = resp.json()
+                try:
+                    result = resp.json()
+                except ValueError as exc:
+                    raise LLMError(
+                        f"response body is not JSON: {resp.text[:200]!r}"
+                    ) from exc
+                if not isinstance(result, dict):
+                    raise LLMError(
+                        f"response body is not a JSON object: {result!r:.200}"
+                    )
                 return result
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code if exc.response is not None else None

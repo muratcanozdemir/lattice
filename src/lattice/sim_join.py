@@ -37,6 +37,7 @@ without raising, matching the exact path's zero-vector handling.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Literal
 
 import numpy as np
@@ -62,12 +63,8 @@ def _validate_inputs(
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
     if left.height == 0 or right.height == 0:
         return None
-    left_emb: FloatArray = np.asarray(
-        left.get_column(left_embedding_col).to_list(), dtype=np.float64
-    )
-    right_emb: FloatArray = np.asarray(
-        right.get_column(right_embedding_col).to_list(), dtype=np.float64
-    )
+    left_emb = _embedding_matrix(left, left_embedding_col, side="left")
+    right_emb = _embedding_matrix(right, right_embedding_col, side="right")
     if (
         left_emb.ndim != 2
         or right_emb.ndim != 2
@@ -77,6 +74,58 @@ def _validate_inputs(
             f"embedding dimension mismatch: left {left_emb.shape} vs right {right_emb.shape}"
         )
     return left_emb, right_emb
+
+
+def _embedding_matrix(df: pl.DataFrame, col: str, *, side: str) -> FloatArray:
+    """The embedding column as a 2-D float array, or a ValueError that says
+    what is wrong with it: nulls, rows of different lengths, NaN or inf.
+    Non-finite values would otherwise turn into NaN similarities that sort
+    unpredictably instead of failing."""
+    column = df.get_column(col)
+    if column.null_count():
+        raise ValueError(
+            f"{side} embedding column {col!r} has {column.null_count()} null row(s)"
+        )
+    try:
+        emb: FloatArray = np.asarray(column.to_list(), dtype=np.float64)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(
+            f"{side} embedding column {col!r} must hold numeric vectors of "
+            f"equal length: {exc}"
+        ) from exc
+    if emb.ndim != 2:
+        raise ValueError(
+            f"{side} embedding column {col!r} must hold numeric vectors of "
+            f"equal length, got an array of shape {emb.shape}"
+        )
+    if not np.isfinite(emb).all():
+        raise ValueError(
+            f"{side} embedding column {col!r} contains NaN, inf or null elements"
+        )
+    return emb
+
+
+def _check_output_columns(
+    left: pl.DataFrame,
+    right: pl.DataFrame,
+    *,
+    similarity_col: str,
+    left_prefix: str,
+    right_prefix: str,
+) -> None:
+    """Every output column name must be distinct: a clash would silently
+    overwrite one value with another in the joined row."""
+    names = (
+        [f"{left_prefix}{c}" for c in left.columns]
+        + [f"{right_prefix}{c}" for c in right.columns]
+        + [similarity_col]
+    )
+    clashes = sorted(name for name, count in Counter(names).items() if count > 1)
+    if clashes:
+        raise ValueError(
+            f"output column name clash {clashes}: choose left_prefix, "
+            f"right_prefix and similarity_col so every name is distinct"
+        )
 
 
 def _unit(vectors: FloatArray) -> FloatArray:
@@ -132,6 +181,15 @@ def _sim_join_exact_chunked(
     chunk, merge its candidates with the current best-k and re-select the
     top-k. Compute is still O(n_left * n_right) - this bounds memory, not
     asymptotic time.
+
+    Equal similarities are broken by the lower right-row index, so the
+    result does not depend on chunk_size. The running best is kept sorted
+    by (similarity desc, index asc) and chunk indices only increase, so in
+    `merged` equal values always appear in ascending index order: taking
+    the leftmost ones at the cut-off value takes the lowest indices.
+    "Equal" means bitwise: BLAS may round mathematically equal dot
+    products differently depending on the chunk's shape, and such
+    near-ties can still order differently between chunk sizes.
     """
     left_unit = _unit(left_emb)
     right_unit = _unit(right_emb)
@@ -153,21 +211,23 @@ def _sim_join_exact_chunked(
         merged_sims = np.concatenate([best_sims, chunk_sims], axis=1)
         merged_idx = np.concatenate([best_idx, chunk_idx], axis=1)
 
-        width = merged_sims.shape[1]
-        take = min(eff_k, width)
-        # argpartition per row for the new best-`take`, then keep them
-        # (not yet fully sorted - sorted once at the very end).
-        part = np.argpartition(-merged_sims, take - 1, axis=1)[:, :take]
-        best_sims = np.take_along_axis(merged_sims, part, axis=1)
-        best_idx = np.take_along_axis(merged_idx, part, axis=1)
+        take = min(eff_k, merged_sims.shape[1])
+        # The take-th largest value per row is the cut-off: keep everything
+        # above it, then the leftmost entries equal to it until `take` are
+        # kept. Linear per row, like argpartition, but deterministic on ties.
+        cutoff = -np.partition(-merged_sims, take - 1, axis=1)[:, take - 1 : take]
+        above = merged_sims > cutoff
+        at = merged_sims == cutoff
+        room = take - above.sum(axis=1, keepdims=True)
+        keep = above | (at & (np.cumsum(at, axis=1) <= room))
+        kept_sims = merged_sims[keep].reshape(n_left, take)
+        kept_idx = merged_idx[keep].reshape(n_left, take)
+        # lexsort: last key is primary - similarity desc, then index asc.
+        order = np.lexsort((kept_idx, -kept_sims), axis=1)
+        best_sims = np.take_along_axis(kept_sims, order, axis=1)
+        best_idx = np.take_along_axis(kept_idx, order, axis=1)
 
-    order = np.argsort(-best_sims, axis=1)
-    sorted_sims = np.take_along_axis(best_sims, order, axis=1)
-    sorted_idx = np.take_along_axis(best_idx, order, axis=1)
-
-    return [sorted_idx[i] for i in range(n_left)], [
-        sorted_sims[i] for i in range(n_left)
-    ]
+    return [best_idx[i] for i in range(n_left)], [best_sims[i] for i in range(n_left)]
 
 
 def _sim_join_approximate(
@@ -228,7 +288,8 @@ def sim_join(
     array[float] columns of equal width).
 
     method="exact" (default) is deterministic and chunked for bounded
-    memory. method="approximate" uses an HNSW index (usearch) and trades
+    memory; equal similarities are ordered by right-row position, whatever
+    the chunk_size. method="approximate" uses an HNSW index (usearch) and trades
     a small, tunable recall loss for sub-quadratic query time - pick it
     deliberately for large `right` tables, not by default.
 
@@ -243,10 +304,21 @@ def sim_join(
     pair, ordered by left row then descending similarity.
 
     Zero vectors get similarity 0.0 against everything rather than
-    raising or producing NaN, in both methods.
+    raising or producing NaN, in both methods. Null embeddings, vectors of
+    different lengths, NaN or inf, and output column name clashes raise
+    ValueError.
     """
+    if method not in ("exact", "approximate"):
+        raise ValueError(f"method must be 'exact' or 'approximate', got {method!r}")
     if threads < 0:
         raise ValueError(f"threads must be >= 0, got {threads}")
+    _check_output_columns(
+        left,
+        right,
+        similarity_col=similarity_col,
+        left_prefix=left_prefix,
+        right_prefix=right_prefix,
+    )
     validated = _validate_inputs(
         left, right, left_embedding_col, right_embedding_col, k, chunk_size
     )
@@ -258,12 +330,10 @@ def sim_join(
         top_idx, top_sim = _sim_join_exact_chunked(
             left_emb, right_emb, k=k, chunk_size=chunk_size
         )
-    elif method == "approximate":
+    else:
         top_idx, top_sim = _sim_join_approximate(
             left_emb, right_emb, k=k, threads=threads
         )
-    else:
-        raise ValueError(f"method must be 'exact' or 'approximate', got {method!r}")
 
     return _assemble(
         left,

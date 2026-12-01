@@ -1,8 +1,11 @@
+import json
+
 import httpx
 import pytest
 import respx
 
-from lattice import ClientConfig, LLMClient, LLMError
+from lattice import ClientConfig, LLMClient, LLMError, MetricsCollector
+from lattice.client import _estimate_tokens, _TokenBucket
 
 
 def _completion_response(content: str = "hello", total: int = 30) -> dict:
@@ -287,3 +290,463 @@ async def test_concurrency_bound_is_respected():
                 ]
             )
         assert max_seen <= 2
+
+
+# --- edge cases ---------------------------------------------------------
+
+BASE = "http://localhost:8080"
+
+
+def _config(**overrides) -> ClientConfig:
+    values = dict(
+        base_url=BASE,
+        model="test-model",
+        rpm=10_000,
+        tpm=10_000_000,
+        backoff_base_seconds=0.0,
+    )
+    values.update(overrides)
+    return ClientConfig(**values)
+
+
+async def _complete_once(response: httpx.Response, **config_overrides):
+    """One call against a mocked endpoint. Returns (result or exception,
+    metrics snapshot, route)."""
+    metrics = MetricsCollector()
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(return_value=response)
+        async with LLMClient(_config(**config_overrides), metrics=metrics) as client:
+            try:
+                outcome = await client.acomplete([{"role": "user", "content": "hi"}])
+            except Exception as exc:  # noqa: BLE001 - returned for the test to inspect
+                outcome = exc
+    return outcome, metrics.metrics, route
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+async def test_retries_every_retryable_5xx(status):
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            side_effect=[
+                httpx.Response(status, json={"error": "boom"}),
+                httpx.Response(200, json=_completion_response()),
+            ]
+        )
+        async with LLMClient(_config()) as client:
+            result = await client.acomplete([{"role": "user", "content": "hi"}])
+    assert result.text == "hello"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422, 501])
+async def test_non_retryable_statuses_fail_after_one_attempt(status):
+    outcome, metrics, route = await _complete_once(
+        httpx.Response(status, json={"error": "nope"}), max_retries=5
+    )
+    assert isinstance(outcome, LLMError)
+    assert str(status) in str(outcome)
+    assert route.call_count == 1
+    assert (metrics.num_calls, metrics.num_failed_calls) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_max_retries_zero_makes_exactly_one_attempt():
+    outcome, metrics, route = await _complete_once(
+        httpx.Response(503, json={}), max_retries=0
+    )
+    assert isinstance(outcome, LLMError)
+    assert "after 1 attempts" in str(outcome)
+    assert route.call_count == 1
+    assert metrics.num_failed_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_backoff_doubles_each_attempt_with_bounded_jitter(monkeypatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("lattice.client.asyncio.sleep", fake_sleep)
+    outcome, _, route = await _complete_once(
+        httpx.Response(429, json={}), max_retries=3, backoff_base_seconds=0.5
+    )
+    assert isinstance(outcome, LLMError)
+    assert route.call_count == 4
+    # no sleep after the last attempt
+    assert len(sleeps) == 3
+    for attempt, slept in enumerate(sleeps):
+        base = 0.5 * 2**attempt
+        assert base <= slept <= base * 1.1
+
+
+@pytest.mark.asyncio
+async def test_retries_on_timeout_then_succeeds():
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            side_effect=[
+                httpx.ReadTimeout("slow"),
+                httpx.Response(200, json=_completion_response()),
+            ]
+        )
+        async with LLMClient(_config()) as client:
+            result = await client.acomplete([{"role": "user", "content": "hi"}])
+    assert result.text == "hello"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_exhausted_transport_errors_raise_llm_error_with_cause():
+    metrics = MetricsCollector()
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(
+            side_effect=httpx.ConnectError("refused")
+        )
+        async with LLMClient(_config(max_retries=2), metrics=metrics) as client:
+            with pytest.raises(LLMError, match="after 3 attempts") as info:
+                await client.acomplete([{"role": "user", "content": "hi"}])
+    assert isinstance(info.value.__cause__, httpx.ConnectError)
+    assert metrics.metrics.num_failed_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(httpx.Response(200, content=b"<html>oops</html>"), id="html"),
+        pytest.param(httpx.Response(200, content=b""), id="empty-body"),
+        pytest.param(httpx.Response(200, json=[1, 2]), id="json-array"),
+        pytest.param(httpx.Response(200, json="text"), id="json-string"),
+        pytest.param(httpx.Response(200, json={}), id="no-choices"),
+        pytest.param(httpx.Response(200, json={"choices": []}), id="empty-choices"),
+        pytest.param(httpx.Response(200, json={"choices": None}), id="null-choices"),
+        pytest.param(httpx.Response(200, json={"choices": [{}]}), id="no-message"),
+        pytest.param(
+            httpx.Response(200, json={"choices": [{"message": None}]}),
+            id="null-message",
+        ),
+        pytest.param(
+            httpx.Response(200, json={"choices": [{"message": {"content": 42}}]}),
+            id="non-string-content",
+        ),
+    ],
+)
+async def test_malformed_success_response_is_a_failed_call(response):
+    outcome, metrics, route = await _complete_once(response, max_retries=3)
+    assert isinstance(outcome, LLMError)
+    assert route.call_count == 1  # malformed, not transient: no retry
+    assert (metrics.num_calls, metrics.num_failed_calls) == (1, 1)
+    assert metrics.total_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_missing_usage_counts_as_zero_tokens():
+    body = _completion_response()
+    del body["usage"]
+    outcome, metrics, _ = await _complete_once(
+        httpx.Response(200, json=body), price_per_1k=(1.0, 2.0)
+    )
+    assert outcome.usage.total_tokens == 0
+    assert outcome.usage.cost_usd == 0.0
+    assert (metrics.num_calls, metrics.num_failed_calls) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_null_usage_counts_are_zero_and_cost_still_computes():
+    body = _completion_response()
+    body["usage"] = {
+        "prompt_tokens": None,
+        "completion_tokens": 7,
+        "total_tokens": None,
+    }
+    outcome, metrics, _ = await _complete_once(
+        httpx.Response(200, json=body), price_per_1k=(1.0, 2.0)
+    )
+    assert outcome.usage.prompt_tokens == 0
+    assert outcome.usage.completion_tokens == 7
+    assert outcome.usage.total_tokens == 0
+    assert outcome.usage.cost_usd == pytest.approx(7 / 1000 * 2.0)
+    assert metrics.total_completion_tokens == 7
+
+
+@pytest.mark.asyncio
+async def test_partial_usage_keeps_the_fields_present():
+    body = _completion_response()
+    body["usage"] = {"total_tokens": 99}
+    outcome, _, _ = await _complete_once(httpx.Response(200, json=body))
+    assert (outcome.usage.prompt_tokens, outcome.usage.total_tokens) == (0, 99)
+
+
+@pytest.mark.asyncio
+async def test_no_cost_without_pricing():
+    outcome, metrics, _ = await _complete_once(
+        httpx.Response(200, json=_completion_response())
+    )
+    assert outcome.usage.cost_usd is None
+    assert metrics.cost_complete is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [None, ""])
+async def test_missing_or_empty_response_model_falls_back_to_config(model):
+    body = _completion_response()
+    if model is None:
+        del body["model"]
+    else:
+        body["model"] = model
+    outcome, _, _ = await _complete_once(
+        httpx.Response(200, json=body), model="configured"
+    )
+    assert outcome.model == "configured"
+
+
+@pytest.mark.asyncio
+async def test_response_model_is_reported_when_present():
+    body = _completion_response()
+    body["model"] = "served-model-v2"
+    outcome, _, _ = await _complete_once(httpx.Response(200, json=body))
+    assert outcome.model == "served-model-v2"
+    assert outcome.raw == body
+
+
+@pytest.mark.asyncio
+async def test_empty_content_is_returned_as_empty_text():
+    outcome, _, _ = await _complete_once(
+        httpx.Response(200, json=_completion_response(content=""))
+    )
+    assert outcome.text == ""
+
+
+@pytest.mark.asyncio
+async def test_trailing_slash_in_base_url_is_ignored():
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_completion_response())
+        )
+        async with LLMClient(_config(base_url=BASE + "///")) as client:
+            await client.acomplete([{"role": "user", "content": "hi"}])
+    assert route.call_count == 1
+    assert route.calls.last.request.url.path == "/v1/chat/completions"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key", [None, ""])
+async def test_no_authorization_header_without_api_key(api_key):
+    _, _, route = await _complete_once(
+        httpx.Response(200, json=_completion_response()), api_key=api_key
+    )
+    assert "authorization" not in route.calls.last.request.headers
+
+
+@pytest.mark.asyncio
+async def test_default_payload_shape():
+    messages = [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "hi"},
+    ]
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_completion_response())
+        )
+        async with LLMClient(_config()) as client:
+            await client.acomplete(messages)
+    sent = json.loads(route.calls.last.request.content)
+    assert sent == {"model": "test-model", "messages": messages, "temperature": 0.0}
+
+
+@pytest.mark.asyncio
+async def test_payload_carries_temperature_and_response_format():
+    fmt = {"type": "json_object"}
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_completion_response())
+        )
+        async with LLMClient(_config()) as client:
+            await client.acomplete(
+                [{"role": "user", "content": "hi"}],
+                temperature=0.7,
+                response_format=fmt,
+            )
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["temperature"] == 0.7
+    assert sent["response_format"] == fmt
+
+
+@pytest.mark.asyncio
+async def test_extra_body_overrides_top_level_payload_keys():
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_completion_response())
+        )
+        async with LLMClient(_config()) as client:
+            await client.acomplete(
+                [{"role": "user", "content": "hi"}],
+                temperature=0.1,
+                extra_body={"model": "override", "temperature": 1.0},
+            )
+    sent = json.loads(route.calls.last.request.content)
+    assert (sent["model"], sent["temperature"]) == ("override", 1.0)
+
+
+@pytest.mark.asyncio
+async def test_empty_extra_body_changes_nothing():
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_completion_response())
+        )
+        async with LLMClient(_config()) as client:
+            await client.acomplete([{"role": "user", "content": "hi"}], extra_body={})
+    assert set(json.loads(route.calls.last.request.content)) == {
+        "model",
+        "messages",
+        "temperature",
+    }
+
+
+@pytest.mark.asyncio
+async def test_empty_message_list_is_sent_as_is():
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_completion_response())
+        )
+        async with LLMClient(_config()) as client:
+            await client.acomplete([])
+    assert json.loads(route.calls.last.request.content)["messages"] == []
+
+
+@pytest.mark.asyncio
+async def test_context_manager_closes_the_http_client():
+    async with LLMClient(_config()) as client:
+        assert not client._http.is_closed
+    assert client._http.is_closed
+
+
+@pytest.mark.asyncio
+async def test_tpm_reservation_is_refunded_when_actual_usage_is_lower():
+    # reserves len("x"*400)//4 + 512 = 612 tokens, then the response says 30
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_completion_response(total=30))
+        )
+        async with LLMClient(_config(tpm=1_000)) as client:
+            await client.acomplete([{"role": "user", "content": "x" * 400}])
+            assert client._tpm_bucket._tokens == pytest.approx(1_000 - 30, abs=1)
+
+
+@pytest.mark.asyncio
+async def test_tpm_reservation_is_kept_when_usage_is_unreported():
+    body = _completion_response()
+    body["usage"] = None
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=body)
+        )
+        async with LLMClient(_config(tpm=1_000)) as client:
+            await client.acomplete(
+                [{"role": "user", "content": "x" * 400}], max_tokens=100
+            )
+            # 400 chars // 4 = 100 prompt tokens + 100 max_tokens
+            assert client._tpm_bucket._tokens == pytest.approx(1_000 - 200, abs=1)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [("", 1), ("abc", 1), ("abcd", 1), ("a" * 8, 2), ("a" * 4001, 1000)],
+)
+def test_estimate_tokens_is_chars_over_four_with_a_floor_of_one(text, expected):
+    assert _estimate_tokens(text) == expected
+
+
+@pytest.mark.asyncio
+async def test_token_bucket_grants_exactly_its_capacity_without_waiting(monkeypatch):
+    async def no_sleep(seconds: float) -> None:
+        raise AssertionError(f"should not wait, asked to sleep {seconds}")
+
+    monkeypatch.setattr("lattice.client.asyncio.sleep", no_sleep)
+    bucket = _TokenBucket(100)
+    await bucket.acquire(100)
+    assert bucket._tokens == pytest.approx(0, abs=0.1)
+
+
+@pytest.mark.asyncio
+async def test_token_bucket_waits_for_exactly_the_deficit(monkeypatch):
+    now = [1_000.0]
+    sleeps: list[float] = []
+    monkeypatch.setattr("lattice.client.time.monotonic", lambda: now[0])
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("lattice.client.asyncio.sleep", fake_sleep)
+    bucket = _TokenBucket(60)  # refills 1 token per second
+    await bucket.acquire(60)
+    await bucket.acquire(15)
+    assert sleeps == [pytest.approx(15.0)]
+
+
+def test_token_bucket_adjust_is_clamped_to_zero_and_capacity():
+    bucket = _TokenBucket(100)
+    bucket.adjust(-50)  # refund beyond a full bucket
+    assert bucket._tokens == 100
+    bucket.adjust(250)  # consume more than is there
+    assert bucket._tokens == 0
+
+
+def test_token_bucket_refill_never_exceeds_capacity(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr("lattice.client.time.monotonic", lambda: now[0])
+    bucket = _TokenBucket(60)
+    bucket._tokens = 0
+    now[0] = 30.0
+    bucket._refill()
+    assert bucket._tokens == pytest.approx(30)
+    now[0] = 10_000.0
+    bucket._refill()
+    assert bucket._tokens == 60
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        (dict(base_url=""), "base_url"),
+        (dict(rpm=0), "rpm"),
+        (dict(rpm=-1), "rpm"),
+        (dict(rpm=float("nan")), "rpm"),
+        (dict(tpm=0), "tpm"),
+        (dict(timeout_seconds=0), "timeout_seconds"),
+        (dict(timeout_seconds=-5), "timeout_seconds"),
+        (dict(max_concurrency=0), "max_concurrency"),
+        (dict(max_retries=-1), "max_retries"),
+        (dict(backoff_base_seconds=-0.1), "backoff_base_seconds"),
+        (dict(price_per_1k=(-1.0, 1.0)), "price_per_1k"),
+        (dict(price_per_1k=(1.0, -1.0)), "price_per_1k"),
+    ],
+)
+def test_config_rejects_settings_that_would_misbehave(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        _config(**overrides)
+
+
+def test_config_accepts_the_boundaries():
+    config = _config(
+        max_retries=0,
+        max_concurrency=1,
+        backoff_base_seconds=0.0,
+        price_per_1k=(0.0, 0.0),
+        rpm=0.5,
+    )
+    assert config.max_concurrency == 1
+
+
+@pytest.mark.asyncio
+async def test_malformed_response_without_metrics_still_raises_llm_error():
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json={"choices": []})
+        )
+        async with LLMClient(_config()) as client:
+            with pytest.raises(LLMError, match="malformed"):
+                await client.acomplete([{"role": "user", "content": "hi"}])
