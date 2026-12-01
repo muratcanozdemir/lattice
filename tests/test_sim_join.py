@@ -642,3 +642,52 @@ def test_exact_and_approximate_have_the_same_output_schema():
         _join(left, right, k=2).schema
         == _join(left, right, k=2, method="approximate").schema
     )
+
+
+@METHODS
+def test_column_dtypes_survive_the_join(method):
+    from datetime import date
+
+    left = pl.DataFrame(
+        {
+            "day": [date(2025, 1, 2)],
+            "cat": pl.Series(["x"], dtype=pl.Categorical),
+            "small": pl.Series([7], dtype=pl.Int8),
+            "embedding": pl.Series([[1.0, 0.0]], dtype=pl.Array(pl.Float32, 2)),
+        }
+    )
+    right = pl.DataFrame(
+        {
+            "meta": [{"k": 1}, {"k": 2}],
+            "flag": pl.Series([None, True], dtype=pl.Boolean),
+            "embedding": [[0.0, 1.0], [1.0, 0.0]],
+        }
+    )
+    result = _join(left, right, k=2, method=method)
+    assert dict(result.schema) == {
+        "left_day": pl.Date,
+        "left_cat": pl.Categorical,
+        "left_small": pl.Int8,
+        "left_embedding": pl.Array(pl.Float32, 2),
+        "right_meta": pl.Struct({"k": pl.Int64}),
+        "right_flag": pl.Boolean,
+        "right_embedding": pl.List(pl.Float64),
+        "similarity": pl.Float64,
+    }
+    assert result["right_flag"].to_list() == [True, None]
+
+
+def test_join_of_wide_frames_keeps_every_value_in_place():
+    rng = np.random.default_rng(3)
+    left = _frame(rng.normal(size=(30, 4)).tolist(), label=[f"l{i}" for i in range(30)])
+    right = _frame(
+        rng.normal(size=(50, 4)).tolist(),
+        **{f"c{j}": list(range(j, j + 50)) for j in range(10)},
+    )
+    result = _join(left, right, k=3, chunk_size=7)
+    assert result.height == 90
+    # every output row's right columns belong to the same right row
+    for row in result.iter_rows(named=True):
+        rid = row["right_id"]
+        assert [row[f"right_c{j}"] for j in range(10)] == [rid + j for j in range(10)]
+        assert row["left_label"] == f"l{row['left_id']}"
