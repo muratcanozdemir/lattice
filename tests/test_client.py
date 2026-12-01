@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -1025,3 +1026,88 @@ async def test_malformed_completion_keeps_its_tpm_reservation(frozen_clock):
                     [{"role": "user", "content": "x" * 400}], max_tokens=100
                 )
             assert client._tpm_bucket._tokens == pytest.approx(1_000 - 200)
+
+
+# --- cancellation and message shapes ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_refunds_its_tpm_reservation():
+    started = asyncio.Event()
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.sleep(10)
+        return httpx.Response(200, json=_completion_response())
+
+    metrics = MetricsCollector()
+    with respx.mock(base_url=BASE, assert_all_called=False) as mock:
+        mock.post("/v1/chat/completions").mock(side_effect=slow)
+        async with LLMClient(_config(tpm=1_000), metrics=metrics) as client:
+            task = asyncio.create_task(
+                client.acomplete(
+                    [{"role": "user", "content": "x" * 400}], max_tokens=100
+                )
+            )
+            await started.wait()
+            assert client._tpm_bucket._tokens < 1_000
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert client._tpm_bucket._tokens == pytest.approx(1_000, abs=1)
+    # a cancellation is not a failed call
+    assert metrics.metrics.num_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_while_waiting_for_a_slot_refunds_too():
+    release = asyncio.Event()
+
+    async def held(request: httpx.Request) -> httpx.Response:
+        await release.wait()
+        return httpx.Response(200, json=_completion_response())
+
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(side_effect=held)
+        async with LLMClient(_config(tpm=10_000, max_concurrency=1)) as client:
+            first = asyncio.create_task(
+                client.acomplete([{"role": "user", "content": "a"}], max_tokens=1_000)
+            )
+            await asyncio.sleep(0.01)
+            waiting = asyncio.create_task(
+                client.acomplete([{"role": "user", "content": "b"}], max_tokens=2_000)
+            )
+            await asyncio.sleep(0.01)
+            before_cancel = client._tpm_bucket._tokens
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            assert client._tpm_bucket._tokens == pytest.approx(
+                before_cancel + 2_001, abs=1
+            )
+            release.set()
+            await first
+
+
+@pytest.mark.asyncio
+async def test_messages_may_be_any_sequence_of_mappings():
+    from collections import OrderedDict
+    from types import MappingProxyType
+
+    messages = (
+        MappingProxyType({"role": "system", "content": "be brief"}),
+        OrderedDict(role="assistant", content=None),
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+    )
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_completion_response())
+        )
+        async with LLMClient(_config()) as client:
+            result = await client.acomplete(messages)
+    assert result.text == "hello"
+    assert json.loads(route.calls.last.request.content)["messages"] == [
+        {"role": "system", "content": "be brief"},
+        {"role": "assistant", "content": None},
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+    ]

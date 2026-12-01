@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -193,14 +194,16 @@ class LLMClient:
 
     async def acomplete(
         self,
-        messages: list[dict[str, str]],
+        messages: Sequence[Mapping[str, Any]],
         *,
         temperature: float = 0.0,
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
         extra_body: dict[str, Any] | None = None,
     ) -> ChatResult:
-        prompt_text = " ".join(m.get("content") or "" for m in messages)
+        # content may be None (an assistant turn with only tool calls) or a
+        # list of parts; it only feeds the token estimate here.
+        prompt_text = " ".join(str(m.get("content") or "") for m in messages)
         reserved = float(_estimate_tokens(prompt_text) + (max_tokens or 512))
 
         # rpm is taken per attempt, in _request_with_retry: every retry is
@@ -209,7 +212,7 @@ class LLMClient:
 
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "messages": messages,
+            "messages": [dict(m) for m in messages],
             "temperature": temperature,
         }
         if max_tokens is not None:
@@ -219,16 +222,22 @@ class LLMClient:
         if extra_body:
             payload.update(extra_body)
 
-        async with self._semaphore:
-            try:
+        try:
+            async with self._semaphore:
                 data = await self._request_with_retry(payload)
-            except LLMError:
-                # No completion came back, so none of the reserved tokens
-                # were used: give them back for other calls.
-                self._tpm_bucket.adjust(-reserved)
-                if self.metrics is not None:
-                    await self.metrics.record_failure()
-                raise
+        except asyncio.CancelledError:
+            # Cancelled before a completion came back (waiting for a slot,
+            # mid-request or mid-backoff): not a failed call, but the
+            # reserved tokens were never used either.
+            self._tpm_bucket.adjust(-reserved)
+            raise
+        except LLMError:
+            # No completion came back, so none of the reserved tokens were
+            # used: give them back for other calls.
+            self._tpm_bucket.adjust(-reserved)
+            if self.metrics is not None:
+                await self.metrics.record_failure()
+            raise
 
         try:
             text, model, usage = self._parse_response(data)
