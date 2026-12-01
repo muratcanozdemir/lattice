@@ -52,6 +52,30 @@ jobs:
       - name: pytest (coverage floor 99%)
         run: uv run --no-sync pytest -v --cov-fail-under=99
 
+  # The release's build steps (wheel, sdist, twine check, SBOM and its
+  # check) on every pull request, so they can't first fail on a tag. Only
+  # the attestations, which need a release, are left to release.yml.
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Build and check wheel, sdist and SBOM, as release.yml does
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          scripts/build-release.sh "$version"
+
   lint:
     runs-on: ubuntu-latest
     steps:

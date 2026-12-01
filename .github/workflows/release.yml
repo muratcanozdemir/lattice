@@ -41,8 +41,6 @@ concurrency:
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
-  CYCLONEDX_BOM_VERSION: 9.0.1
-  TWINE_VERSION: 7.0.0
 
 jobs:
   # The tagged code must pass the same checks as CI, on every supported
@@ -129,47 +127,11 @@ jobs:
       - name: Install Python
         run: uv python install
 
-      - name: Build wheel and sdist
+      - name: Build and check wheel, sdist and SBOM
+        # the same script CI runs on every pull request
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          uv build --out-dir dist
-          for f in "lattice_polars-$VERSION-py3-none-any.whl" "lattice_polars-$VERSION.tar.gz"; do
-            test -f "dist/$f" || { echo "::error::expected dist/$f"; ls -l dist; exit 1; }
-          done
-          ls -l dist
-
-      - name: Check package metadata
-        # what PyPI will render and accept: README markup, required fields
-        run: uvx --from "twine==$TWINE_VERSION" twine check --strict dist/*
-
-      - name: SBOM (runtime dependencies only)
-        # outside dist/, so it is not itself a subject of the attestations
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          mkdir -p sbom
-          uv sync --locked --no-dev
-          uvx --from "cyclonedx-bom==$CYCLONEDX_BOM_VERSION" cyclonedx-py environment .venv \
-            --spec-version 1.6 \
-            --output-format JSON \
-            --output-file "sbom/lattice_polars-$VERSION.cdx.json" \
-            --pyproject pyproject.toml \
-            --mc-type library
-
-      - name: Check the SBOM is one actions/attest accepts
-        # actions/attest requires bomFormat, specVersion and serialNumber
-        # (cyclonedx-py's --output-reproducible leaves serialNumber out,
-        # which failed the v0.1.0 release); fail here with a clear message.
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          python3 - <<'PY'
-          import json, os, sys
-          bom = json.load(open(f"sbom/lattice_polars-{os.environ['VERSION']}.cdx.json"))
-          missing = [k for k in ("bomFormat", "specVersion", "serialNumber") if not bom.get(k)]
-          sys.exit(f"SBOM lacks {missing}" if missing else 0)
-          PY
+        run: scripts/build-release.sh "$VERSION"
 
       - name: Attest build provenance
         id: provenance
