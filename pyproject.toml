@@ -51,6 +51,9 @@ include = ["src/lattice", "tests", "docs", "examples", "README.md", "LICENSE", "
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    "live: runs against a real model server (tests/live); skipped unless LATTICE_LIVE_BASE_URL is set",
+]
 addopts = ["--cov=lattice", "--cov-branch", "--cov-report=term-missing:skip-covered"]
 # Any warning fails the run, so a new one is noticed rather than scrolled past.
 filterwarnings = [

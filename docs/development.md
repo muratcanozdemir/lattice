@@ -39,9 +39,39 @@ because respx replaces the connection pool they exercise.
 | `tests/test_logging.py` | what is logged, at which level |
 | `tests/test_docs.py` | every Python example in `README.md` and `docs/` |
 | `tests/test_examples.py` | every script in `examples/` |
+| `tests/test_embeddings.py` | `aembed` and `semantic_embed` |
+| `tests/live/test_live.py` | all of it against a real model server (see below) |
 
 Warnings are errors (`filterwarnings = error`), so a resource leak or a
 deprecation fails the test that causes it.
+
+## Live tests against a real model
+
+`tests/live` runs lattice against real models: completions, structured
+and nested extraction, deduplication, concurrency, client reuse across
+event loops, the learned token estimate, embeddings with `semantic_embed`
+and `sim_join`, and every script in `examples/`. They are skipped unless
+`LATTICE_LIVE_BASE_URL` is set, so CI and the usual `pytest` run don't
+need a model.
+
+`scripts/live/llm.sh` runs a suitable server locally with Docker, on the
+CPU: one [llama.cpp](https://github.com/ggml-org/llama.cpp) server in
+router mode, serving Qwen2.5-1.5B-Instruct for chat and
+nomic-embed-text-v1.5 for embeddings from one base URL
+(`scripts/live/models.ini`). The first start downloads about 1.2 GB into
+`~/.cache/llama.cpp`; the tests then take about half a minute.
+
+<!-- docs-test: skip -->
+```bash
+scripts/live/llm.sh start
+LATTICE_LIVE_BASE_URL=http://127.0.0.1:8080 uv run pytest tests/live -m live --no-cov
+scripts/live/llm.sh stop
+```
+
+To test against another server, set `LATTICE_LIVE_MODEL` and
+`LATTICE_LIVE_EMBEDDING_MODEL` to its model names. The models are small,
+so the assertions check what any working model must get right — valid
+structure, obvious answers — not exact wording.
 
 ## Docs and examples are tested
 
