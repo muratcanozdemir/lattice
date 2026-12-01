@@ -116,6 +116,10 @@ class _TokenBucket:
             logger.debug("rate limit: waiting %.2fs for %s capacity", wait, self.name)
             await asyncio.sleep(wait)
 
+    def new_lock(self) -> None:
+        """A fresh lock for a new event loop; the level carries over."""
+        self._lock = asyncio.Lock()
+
     def adjust(self, delta: float) -> None:
         """Reconcile a prior reservation against actual usage. delta can be negative."""
         self._tokens = max(0.0, min(self.capacity, self._tokens - delta))
@@ -183,7 +187,15 @@ class ClientConfig:
 
 
 class LLMClient:
-    """Async chat-completion client. One instance per provider/model."""
+    """Async chat-completion client. One instance per provider/model.
+
+    `aclose()` (or leaving `async with`) releases the client's connections;
+    the client stays usable and reconnects on its next call. So one client
+    can serve several event loops one after another - several sync
+    semantic_extract() calls, say, each of which runs its own asyncio.run
+    and releases the connections when it ends - keeping its rate-limit
+    budgets across them. It can't be shared by two loops running at once.
+    """
 
     def __init__(
         self, config: ClientConfig, *, metrics: MetricsCollector | None = None
@@ -193,17 +205,58 @@ class LLMClient:
         self._rpm_bucket = _TokenBucket(config.rpm, name="requests")
         self._tpm_bucket = _TokenBucket(config.tpm, name="tokens")
         self._semaphore = asyncio.Semaphore(config.max_concurrency)
-        headers = {"Content-Type": "application/json"}
-        if config.api_key:
-            headers["Authorization"] = f"Bearer {config.api_key}"
-        self._http = httpx.AsyncClient(
-            base_url=config.base_url.rstrip("/"),
-            headers=headers,
-            timeout=config.timeout_seconds,
-        )
+        # The connection pool, opened on first use, and the loop it, the
+        # semaphore and the bucket locks belong to.
+        self._http: httpx.AsyncClient | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _connection(self) -> httpx.AsyncClient:
+        """The connection pool for the running loop, opening one if needed."""
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            if self._loop is not None and self._loop.is_running():
+                raise RuntimeError(
+                    "this LLMClient is in use by another event loop that is "
+                    "still running; create one client per event loop"
+                )
+            if self._http is not None:
+                logger.warning(
+                    "the event loop this client last ran on ended without "
+                    "aclose(): its connections could not be closed"
+                )
+                self._http = None
+            # semaphores and locks are tied to the loop they are used on
+            self._semaphore = asyncio.Semaphore(self.config.max_concurrency)
+            self._rpm_bucket.new_lock()
+            self._tpm_bucket.new_lock()
+            self._loop = loop
+        if self._http is None:
+            headers = {"Content-Type": "application/json"}
+            if self.config.api_key:
+                headers["Authorization"] = f"Bearer {self.config.api_key}"
+            self._http = httpx.AsyncClient(
+                base_url=self.config.base_url.rstrip("/"),
+                headers=headers,
+                timeout=self.config.timeout_seconds,
+            )
+        return self._http
 
     async def aclose(self) -> None:
-        await self._http.aclose()
+        """Close the client's connections. The client remains usable: its
+        next call opens new ones."""
+        if self._http is None:
+            return
+        if self._loop is not asyncio.get_running_loop():
+            if self._loop is not None and self._loop.is_running():
+                raise RuntimeError(
+                    "this LLMClient's connections belong to another event "
+                    "loop that is still running; close it from that loop"
+                )
+            # opened on a loop that has ended: nothing can close them now
+            self._http = None
+            return
+        http, self._http = self._http, None
+        await http.aclose()
 
     async def __aenter__(self) -> LLMClient:
         return self
@@ -220,6 +273,7 @@ class LLMClient:
         response_format: dict[str, Any] | None = None,
         extra_body: dict[str, Any] | None = None,
     ) -> ChatResult:
+        http = self._connection()
         # content may be None (an assistant turn with only tool calls) or a
         # list of parts; it only feeds the token estimate here.
         prompt_text = " ".join(str(m.get("content") or "") for m in messages)
@@ -243,7 +297,7 @@ class LLMClient:
 
         try:
             async with self._semaphore:
-                data = await self._request_with_retry(payload)
+                data = await self._request_with_retry(http, payload)
         except asyncio.CancelledError:
             # Cancelled before a completion came back (waiting for a slot,
             # mid-request or mid-backoff): not a failed call, but the
@@ -313,13 +367,15 @@ class LLMClient:
         )
         return text, data.get("model") or self.config.model, usage
 
-    async def _request_with_retry(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _request_with_retry(
+        self, http: httpx.AsyncClient, payload: dict[str, Any]
+    ) -> dict[str, Any]:
         last_exc: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
             retry_after: float | None = None
             await self._rpm_bucket.acquire(1.0)
             try:
-                resp = await self._http.post("/v1/chat/completions", json=payload)
+                resp = await http.post("/v1/chat/completions", json=payload)
                 if (
                     resp.status_code >= 400
                     and resp.status_code not in RETRYABLE_STATUS_CODES

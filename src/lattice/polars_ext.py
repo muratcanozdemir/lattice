@@ -219,16 +219,23 @@ def semantic_extract(
 ) -> pl.DataFrame:
     """Sync convenience wrapper. Raises RuntimeError if called from inside
     a running event loop - use semantic_extract_async() there instead."""
-    return asyncio.run(
-        semantic_extract_async(
-            df,
-            text_column=text_column,
-            output_column=output_column,
-            client=client,
-            schema=schema,
-            prompt_template=prompt_template,
-            failure_mode=failure_mode,
-            max_validation_retries=max_validation_retries,
-            system_prompt=system_prompt,
-        )
-    )
+
+    async def _run() -> pl.DataFrame:
+        try:
+            return await semantic_extract_async(
+                df,
+                text_column=text_column,
+                output_column=output_column,
+                client=client,
+                schema=schema,
+                prompt_template=prompt_template,
+                failure_mode=failure_mode,
+                max_validation_retries=max_validation_retries,
+                system_prompt=system_prompt,
+            )
+        finally:
+            # This loop ends here: release its connections. The client
+            # stays usable and reconnects on its next call.
+            await client.aclose()
+
+    return asyncio.run(_run())

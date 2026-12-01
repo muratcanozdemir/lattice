@@ -625,10 +625,26 @@ async def test_empty_message_list_is_sent_as_is():
 
 
 @pytest.mark.asyncio
-async def test_context_manager_closes_the_http_client():
-    async with LLMClient(_config()) as client:
-        assert not client._http.is_closed
-    assert client._http.is_closed
+async def test_context_manager_closes_the_connections_and_the_client_reconnects():
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_completion_response())
+        )
+        client = LLMClient(_config())
+        assert client._http is None  # nothing opened until the first call
+        async with client:
+            await client.acomplete([{"role": "user", "content": "hi"}])
+            pool = client._http
+            assert pool is not None
+            assert not pool.is_closed
+        assert pool.is_closed
+        assert client._http is None
+        # still usable: the next call opens new connections
+        result = await client.acomplete([{"role": "user", "content": "again"}])
+        assert result.text == "hello"
+        await client.aclose()
+        await client.aclose()  # closing twice is fine
+    assert route.call_count == 2
 
 
 @pytest.mark.asyncio
