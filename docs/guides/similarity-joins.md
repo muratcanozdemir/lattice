@@ -3,8 +3,9 @@
 For each row of `left`, `sim_join` finds the `k` rows of `right` whose
 embeddings are most similar by cosine similarity, and returns one row per
 match. Use it to match queries to documents, link records across two
-catalogues, or find near-duplicates. It needs embeddings, not a model:
-compute them with your embedding model first.
+catalogues, or find near-duplicates. It works on embeddings: compute
+them with [`semantic_embed`](#computing-embeddings-semantic_embed), or
+bring your own.
 
 ```python
 import polars as pl
@@ -24,6 +25,44 @@ matches = sim_join(
 print(matches.select("left_q", "right_doc", "similarity"))
 assert matches["right_doc"].to_list() == ["kitten care", "dog training"]
 ```
+
+## Computing embeddings: `semantic_embed`
+
+`semantic_embed` adds a column of vectors computed by your endpoint's
+`/v1/embeddings`, ready for `sim_join`:
+
+```python
+import polars as pl
+from lattice import ClientConfig, LLMClient, semantic_embed, sim_join
+
+client = LLMClient(ClientConfig(base_url="http://localhost:8080", model="local",
+                                embedding_model="nomic-embed-text"))
+products = pl.DataFrame({"sku": ["A-1", "A-2"],
+                         "title": ["wireless optical mouse", "usb c charging cable"]})
+searches = pl.DataFrame({"query": ["mouse for my laptop", None]})
+
+products = semantic_embed(products, text_column="title", output_column="embedding", client=client)
+searches = semantic_embed(searches, text_column="query", output_column="embedding", client=client)
+searches = searches.drop_nulls("embedding")   # sim_join refuses null vectors
+
+matches = sim_join(searches, products, left_embedding_col="embedding",
+                   right_embedding_col="embedding", k=1)
+print(matches.select("left_query", "right_sku", "similarity"))
+assert products.schema["embedding"] == pl.List(pl.Float64)
+```
+
+- Null texts get a null vector without a call; other values are embedded
+  as `str(value)`.
+- Each distinct text is embedded once, in requests of up to `batch_size`
+  texts (default 64), `max_concurrency` requests at a time.
+- `model=` and `dimensions=` are passed to
+  [`aembed`](client.md#embeddings-aembed).
+- As with `semantic_extract`, the first failed request stops new ones
+  from starting, and its `LLMError` is raised. `semantic_embed_async` is
+  the version to await inside a running event loop.
+
+Embed both sides with the same model: vectors from different models
+aren't comparable.
 
 ## Output
 

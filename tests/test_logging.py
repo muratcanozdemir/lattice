@@ -190,7 +190,8 @@ async def test_batch_summary_counts_extracted_null_and_failed_rows(caplog):
                 max_validation_retries=0,
             )
     assert _records(caplog, "lattice.polars_ext", logging.INFO) == [
-        "items: 4 rows, 2 extracted, 1 null input, 1 without a valid response"
+        "items: 4 rows (3 distinct texts), 2 extracted, 1 null input, "
+        "1 without a valid response"
     ]
 
 
@@ -215,5 +216,5 @@ async def test_stopping_a_batch_is_a_warning_with_rows_not_started(caplog):
                     max_validation_retries=0,
                 )
     assert _records(caplog, "lattice.polars_ext", logging.WARNING) == [
-        "row 0 failed (ExtractionError): stopping, 3 of 4 rows not started"
+        "row 0 failed (ExtractionError): stopping, 3 of 4 distinct texts not started"
     ]

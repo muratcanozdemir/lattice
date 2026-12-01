@@ -1,9 +1,11 @@
 # The client
 
-`LLMClient` is an async client for one OpenAI-compatible endpoint and
-model. Everything else in lattice that calls a model —
-[`extract`](extraction.md), [`semantic_extract`](dataframes.md) — goes
-through one, so its limits apply to all of it.
+`LLMClient` is an async client for one OpenAI-compatible endpoint: chat
+completions (`acomplete`) and embeddings (`aembed`). Everything else in
+lattice that calls a model — [`extract`](extraction.md),
+[`semantic_extract`](dataframes.md),
+[`semantic_embed`](similarity-joins.md#computing-embeddings-semantic_embed)
+— goes through one, so its limits apply to all of it.
 
 ## Configuration
 
@@ -38,6 +40,8 @@ config = ClientConfig(
 | `backoff_base_seconds` | `1.0` | first retry's wait; doubles each retry, plus up to 10% jitter |
 | `max_retry_after_seconds` | `60` | the longest `Retry-After` wait honoured; a longer one fails the call |
 | `price_per_1k` | `None` | USD per 1,000 (prompt, completion) tokens. None: no cost is computed. |
+| `embedding_model` | `""` | the model [`aembed`](#embeddings-aembed) asks for; empty uses `model` |
+| `embedding_price_per_1k` | `None` | USD per 1,000 tokens embedded. None: embeddings have no cost. |
 
 Settings that couldn't work are refused when the config is made, with a
 `ValueError`: an empty `base_url`, `rpm`, `tpm` or `timeout_seconds` of 0
@@ -85,10 +89,18 @@ cover it.
 - **Requests.** Every HTTP attempt takes one request from `rpm`. A call
   that is retried twice uses three.
 - **Tokens.** Before sending, a call reserves its prompt's estimated size
-  (characters ÷ 4) plus `max_tokens` (512 if unset). When the response
-  arrives the reservation is corrected to the `total_tokens` the server
-  reports. A call that fails without a completion, or is cancelled, gets
-  its reservation back.
+  plus `max_tokens` (512 if unset). When the response arrives the
+  reservation is corrected to the `total_tokens` the server reports. A
+  call that fails without a completion, or is cancelled, gets its
+  reservation back.
+- **The estimate learns.** It starts at 4 characters a token, and each
+  response's reported `prompt_tokens` moves it towards the real ratio for
+  your model and your text (measured with Qwen2.5: English prose 5.4,
+  Turkish 3.2, JSON 1.8). Only prompts of 400 characters or more count:
+  in shorter ones the chat template's own tokens (29 for Qwen2.5)
+  outweigh the text. So the reservations, and the waits they cause, get more
+  accurate over the first few calls. Servers that don't report usage leave
+  it at 4.
 - A single request bigger than the whole `tpm` limit is sent without
   waiting (it could never fit) and logged as a warning.
 
@@ -131,6 +143,43 @@ async def main():
 asyncio.run(main())
 ```
 
+## Embeddings: `aembed`
+
+`aembed` sends a list of texts to `POST /v1/embeddings` in one request
+and returns one vector per text, in the same order:
+
+```python
+import asyncio
+from lattice import ClientConfig, LLMClient
+
+async def main():
+    config = ClientConfig(
+        base_url="http://localhost:8080",
+        model="local",
+        embedding_model="nomic-embed-text",   # if the embedding model differs
+        embedding_price_per_1k=0.02,
+    )
+    async with LLMClient(config) as client:
+        result = await client.aembed(["a cat on a mat", "rocket engines"])
+    print(len(result.vectors), len(result.vectors[0]))
+    print(result.usage)        # prompt_tokens and total_tokens; no completion
+    assert len(result.vectors) == 2
+
+asyncio.run(main())
+```
+
+- `model=` overrides `embedding_model` for one call; `dimensions=` asks
+  models that support it (OpenAI's `text-embedding-3-*`) for shorter
+  vectors; `extra_body=` adds request fields.
+- Rate limits, retries, `Retry-After`, metrics, cancellation and the
+  event-loop rules are those of `acomplete`.
+- A response that isn't one numeric vector per text raises `LLMError`;
+  an empty list returns at once, without a request.
+- Servers limit how many texts one request may carry (often 2,048 for
+  OpenAI, less for local servers). For a column of any size, use
+  [`semantic_embed`](similarity-joins.md#computing-embeddings-semantic_embed),
+  which batches.
+
 ## Cost and usage: `MetricsCollector`
 
 Each `ChatResult.usage` has the call's tokens, and `cost_usd` when
@@ -154,6 +203,8 @@ async def main():
 asyncio.run(main())
 ```
 
+- Embedding calls count too, with their tokens as prompt tokens and
+  their cost from `embedding_price_per_1k`.
 - A failed call (anything that raised `LLMError`) counts in `num_calls`
   and `num_failed_calls`, and adds no tokens.
 - `total_cost_usd` only covers priced calls. `cost_complete` is `False`

@@ -1,8 +1,9 @@
-"""Async client for OpenAI-compatible chat completion endpoints.
+"""Async client for OpenAI-compatible chat completion and embedding endpoints.
 
 Works unmodified against llama.cpp's llama-server, vLLM, OpenAI, or any
-other server implementing POST /v1/chat/completions with the standard
-request/response shape. No provider-specific branching.
+other server implementing POST /v1/chat/completions (and, for aembed,
+POST /v1/embeddings) with the standard request/response shapes. No
+provider-specific branching.
 
 Rate limiting is two independent buckets (requests/min, tokens/min) rather
 than a single combined limiter, because providers enforce both
@@ -11,17 +12,21 @@ retries included, takes a request from the rpm bucket: the provider counts
 each one.
 
 Token-per-minute accounting is necessarily approximate before a response
-arrives: prompt tokens are estimated via a cheap heuristic and reserved
+arrives: prompt tokens are estimated from the prompt's length and reserved
 up front, then the bucket is reconciled against actual usage once the
-response lands. This under- or over-reserves slightly but converges over
-a session; it is not exact, and is not meant to be. A call that fails
-without a completion gives its whole reservation back.
+response lands. The estimate starts at 4 characters per token and learns
+the real ratio from the prompt token counts the server reports for
+prompts of 400 characters or more (shorter ones are dominated by the chat
+template's own tokens), so it follows the model's tokenizer and the text
+(code, non-English text and JSON run well under 4). It is not exact, and is not meant to be. A call
+that fails without a completion gives its whole reservation back.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import time
 from collections.abc import Mapping, Sequence
@@ -70,9 +75,26 @@ def _describe(exc: BaseException | None) -> str:
     return type(exc).__name__ if exc is not None else "unknown error"
 
 
-def _estimate_tokens(text: str) -> int:
-    """Cheap chars/4 heuristic. Reserved capacity only, never billed."""
-    return max(1, len(text) // 4)
+# The token estimate's starting ratio, and the range it may learn within:
+# outside it, a reported count is more likely wrong than the text unusual.
+_DEFAULT_CHARS_PER_TOKEN = 4.0
+_MIN_CHARS_PER_TOKEN = 0.5
+_MAX_CHARS_PER_TOKEN = 10.0
+# How far one response moves the learned ratio: enough to adapt within a
+# few calls, little enough that one odd prompt doesn't swing it.
+_LEARNING_RATE = 0.3
+# Only prompts at least this long teach the ratio. prompt_tokens includes
+# the chat template (Qwen2.5's adds 29 tokens to every call), which swamps
+# a short prompt: 7 characters measured as 0.22 characters a token, and a
+# run of short prompts would leave long ones reserving 10x their tokens.
+_MIN_LEARNING_CHARS = 400
+
+
+def _estimate_tokens(
+    text: str, chars_per_token: float = _DEFAULT_CHARS_PER_TOKEN
+) -> int:
+    """Tokens a text is expected to take. Reserved capacity only, never billed."""
+    return max(1, math.ceil(len(text) / chars_per_token))
 
 
 class _TokenBucket:
@@ -141,6 +163,16 @@ class ChatResult:
     raw: dict[str, Any] = field(repr=False)
 
 
+@dataclass
+class EmbeddingResult:
+    """One vector per input text, in the order of the inputs."""
+
+    vectors: list[list[float]]
+    usage: Usage
+    model: str
+    raw: dict[str, Any] = field(repr=False)
+
+
 class LLMError(Exception):
     """Raised when a request exhausts retries or fails non-retryably."""
 
@@ -161,6 +193,10 @@ class ClientConfig:
     max_retry_after_seconds: float = 60.0
     # USD per 1K tokens, (prompt, completion). None disables cost tracking.
     price_per_1k: tuple[float, float] | None = None
+    # The model aembed() asks for; "" uses `model`.
+    embedding_model: str = ""
+    # USD per 1K input tokens for embeddings. None: no cost for them.
+    embedding_price_per_1k: float | None = None
 
     def __post_init__(self) -> None:
         """Reject settings that would otherwise misbehave quietly:
@@ -184,10 +220,17 @@ class ClientConfig:
             price >= 0 for price in self.price_per_1k
         ):
             raise ValueError(f"price_per_1k must be >= 0, got {self.price_per_1k}")
+        if self.embedding_price_per_1k is not None and not (
+            self.embedding_price_per_1k >= 0
+        ):
+            raise ValueError(
+                f"embedding_price_per_1k must be >= 0, "
+                f"got {self.embedding_price_per_1k}"
+            )
 
 
 class LLMClient:
-    """Async chat-completion client. One instance per provider/model.
+    """Async chat-completion and embedding client. One instance per provider.
 
     `aclose()` (or leaving `async with`) releases the client's connections;
     the client stays usable and reconnects on its next call. So one client
@@ -209,6 +252,17 @@ class LLMClient:
         # semaphore and the bucket locks belong to.
         self._http: httpx.AsyncClient | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        # Learned from reported prompt token counts; see the module docstring.
+        self._chars_per_token = _DEFAULT_CHARS_PER_TOKEN
+
+    def _learn_chars_per_token(self, chars: int, prompt_tokens: int) -> None:
+        """Move the estimate towards a prompt's actual characters per token."""
+        if chars < _MIN_LEARNING_CHARS or prompt_tokens <= 0:
+            return
+        observed = min(
+            _MAX_CHARS_PER_TOKEN, max(_MIN_CHARS_PER_TOKEN, chars / prompt_tokens)
+        )
+        self._chars_per_token += _LEARNING_RATE * (observed - self._chars_per_token)
 
     def _connection(self) -> httpx.AsyncClient:
         """The connection pool for the running loop, opening one if needed."""
@@ -277,7 +331,9 @@ class LLMClient:
         # content may be None (an assistant turn with only tool calls) or a
         # list of parts; it only feeds the token estimate here.
         prompt_text = " ".join(str(m.get("content") or "") for m in messages)
-        reserved = float(_estimate_tokens(prompt_text) + (max_tokens or 512))
+        reserved = float(
+            _estimate_tokens(prompt_text, self._chars_per_token) + (max_tokens or 512)
+        )
 
         # rpm is taken per attempt, in _request_with_retry: every retry is
         # a request the provider counts.
@@ -297,7 +353,9 @@ class LLMClient:
 
         try:
             async with self._semaphore:
-                data = await self._request_with_retry(http, payload)
+                data = await self._request_with_retry(
+                    http, "/v1/chat/completions", payload
+                )
         except asyncio.CancelledError:
             # Cancelled before a completion came back (waiting for a slot,
             # mid-request or mid-backoff): not a failed call, but the
@@ -337,8 +395,115 @@ class LLMClient:
         # Reconcile the tpm reservation against what actually happened.
         actual = float(usage.total_tokens) if usage.total_tokens else reserved
         self._tpm_bucket.adjust(actual - reserved)
+        self._learn_chars_per_token(len(prompt_text), usage.prompt_tokens)
 
         return ChatResult(text=text, usage=usage, model=model, raw=data)
+
+    async def aembed(
+        self,
+        texts: Sequence[str],
+        *,
+        model: str | None = None,
+        dimensions: int | None = None,
+        extra_body: dict[str, Any] | None = None,
+    ) -> EmbeddingResult:
+        """Embed texts with POST /v1/embeddings, in one request.
+
+        Rate limits, retries, metrics and the event-loop rules are the
+        same as for acomplete(). `model` defaults to config.embedding_model,
+        else config.model. `dimensions` asks models that support it for
+        shorter vectors. Raises LLMError if the endpoint fails or doesn't
+        return one vector per text.
+        """
+        if isinstance(texts, str):
+            raise TypeError("texts must be a sequence of strings, not one string")
+        texts = list(texts)
+        for text in texts:
+            if not isinstance(text, str):
+                raise TypeError(f"texts must be strings, got {type(text).__name__}")
+        if dimensions is not None and dimensions < 1:
+            raise ValueError(f"dimensions must be >= 1, got {dimensions}")
+        model_name = model or self.config.embedding_model or self.config.model
+        if not texts:
+            cost = 0.0 if self.config.embedding_price_per_1k is not None else None
+            return EmbeddingResult([], Usage(0, 0, 0, cost), model_name, {})
+
+        http = self._connection()
+        chars = sum(len(text) for text in texts)
+        reserved = float(
+            sum(_estimate_tokens(text, self._chars_per_token) for text in texts)
+        )
+        await self._tpm_bucket.acquire(reserved)
+
+        payload: dict[str, Any] = {"model": model_name, "input": texts}
+        if dimensions is not None:
+            payload["dimensions"] = dimensions
+        if extra_body:
+            payload.update(extra_body)
+
+        try:
+            async with self._semaphore:
+                data = await self._request_with_retry(http, "/v1/embeddings", payload)
+            vectors, usage = self._parse_embeddings(data, len(texts))
+        except asyncio.CancelledError:
+            self._tpm_bucket.adjust(-reserved)
+            raise
+        except LLMError:
+            self._tpm_bucket.adjust(-reserved)
+            if self.metrics is not None:
+                await self.metrics.record_failure()
+            raise
+
+        if self.config.embedding_price_per_1k is not None:
+            usage.cost_usd = (
+                usage.prompt_tokens / 1000 * self.config.embedding_price_per_1k
+            )
+        if self.metrics is not None:
+            await self.metrics.record_success(
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=0,
+                total_tokens=usage.total_tokens,
+                cost_usd=usage.cost_usd,
+            )
+        actual = float(usage.total_tokens) if usage.total_tokens else reserved
+        self._tpm_bucket.adjust(actual - reserved)
+        self._learn_chars_per_token(chars, usage.prompt_tokens)
+        return EmbeddingResult(
+            vectors=vectors,
+            usage=usage,
+            model=data.get("model") or model_name,
+            raw=data,
+        )
+
+    @staticmethod
+    def _parse_embeddings(
+        data: dict[str, Any], count: int
+    ) -> tuple[list[list[float]], Usage]:
+        """Vectors in input order, and usage, from a 200 embeddings body."""
+        try:
+            items = data["data"]
+            if not isinstance(items, list):
+                raise TypeError("data is not a list")
+            # Servers may return items out of order; `index` says whose each is.
+            if all(isinstance(item.get("index"), int) for item in items):
+                items = sorted(items, key=lambda item: item["index"])
+            vectors = [[float(x) for x in item["embedding"]] for item in items]
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise LLMError(f"malformed embeddings response: {data!r:.200}") from exc
+        if len(vectors) != count:
+            raise LLMError(
+                f"asked for {count} embeddings, got {len(vectors)}: {data!r:.200}"
+            )
+        if any(not vector for vector in vectors):
+            raise LLMError("embeddings response contains an empty vector")
+        usage_raw = data.get("usage") or {}
+        prompt_tokens = usage_raw.get("prompt_tokens") or 0
+        usage = Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            total_tokens=usage_raw.get("total_tokens") or prompt_tokens,
+        )
+        return vectors, usage
 
     def _parse_response(self, data: dict[str, Any]) -> tuple[str, str, Usage]:
         """Pull text, model and usage out of a 200 response body.
@@ -368,14 +533,14 @@ class LLMClient:
         return text, data.get("model") or self.config.model, usage
 
     async def _request_with_retry(
-        self, http: httpx.AsyncClient, payload: dict[str, Any]
+        self, http: httpx.AsyncClient, path: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         last_exc: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
             retry_after: float | None = None
             await self._rpm_bucket.acquire(1.0)
             try:
-                resp = await http.post("/v1/chat/completions", json=payload)
+                resp = await http.post(path, json=payload)
                 if (
                     resp.status_code >= 400
                     and resp.status_code not in RETRYABLE_STATUS_CODES

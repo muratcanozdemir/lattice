@@ -52,4 +52,7 @@ def test_the_docs_have_python_examples():
 @pytest.mark.parametrize(("where", "code"), BLOCKS, ids=[where for where, _ in BLOCKS])
 def test_doc_example_runs(where, code, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    exec(compile(code, where, "exec"), {"__name__": "__main__"})
+    # dont_inherit: run the example with its own __future__ imports, not this
+    # file's (deferred annotations would leave pydantic unable to resolve
+    # the example's types, which live in this namespace, not in __main__)
+    exec(compile(code, where, "exec", dont_inherit=True), {"__name__": "__main__"})

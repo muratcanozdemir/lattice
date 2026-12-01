@@ -11,7 +11,8 @@ library you call from your own pipeline, against any OpenAI-compatible
 |---|---|
 | **LLM client** | async, with request and token rate limits, retries that honour `Retry-After`, concurrency limits, cost tracking |
 | **Structured extraction** | a Pydantic model in, a validated instance out, or a failure you chose how to handle |
-| **Over DataFrames** | the same, for every row of a column, as a new struct column |
+| **Over DataFrames** | the same, for every row of a column, as a new (nested) struct column; repeated texts are asked once |
+| **Embeddings** | a column of vectors from your endpoint's `/v1/embeddings`, batched |
 | **Similarity joins** | top-k cosine matches between two tables' embeddings, exact or approximate (HNSW) |
 | **Snapshots** | timestamped Parquet versions of a table, with rollback |
 
@@ -50,7 +51,7 @@ assert scored.columns == ["review", "sentiment"]
 | configure the client: limits, retries, cost, lifecycle | [The client](guides/client.md) |
 | get validated objects out of a model | [Structured extraction](guides/extraction.md) |
 | run extraction over a DataFrame | [DataFrames](guides/dataframes.md) |
-| match rows of two tables by embedding | [Similarity joins](guides/similarity-joins.md) |
+| embed a column, match rows of two tables | [Similarity joins](guides/similarity-joins.md) |
 | version a table and roll it back | [Snapshots](guides/snapshots.md) |
 | see what lattice is doing | [Logging](guides/logging.md) |
 | look up a function's parameters | [API reference](reference.md) |

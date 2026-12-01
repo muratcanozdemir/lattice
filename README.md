@@ -44,7 +44,8 @@ scored = semantic_extract(
 print(scored.unnest("sentiment"))
 ```
 
-**Join two tables by embedding similarity**, exactly or with an HNSW index:
+**Join two tables by embedding similarity**, exactly or with an HNSW index,
+on vectors from your endpoint (`semantic_embed`) or your own:
 
 ```python
 import polars as pl
@@ -72,9 +73,9 @@ assert read_latest("scores", root="data")["score"].to_list() == [1]
 assert len(list_snapshots("scores", root="data")) == 2      # nothing deleted
 ```
 
-And underneath: an async client with request and token rate limits,
-retries that honour `Retry-After`, concurrency limits, cost tracking, and
-logging.
+And underneath: an async client for chat completions and embeddings,
+with request and token rate limits, retries that honour `Retry-After`,
+concurrency limits, cost tracking, and logging.
 
 ## Documentation
 
@@ -83,8 +84,8 @@ logging.
 | [Getting started](https://muratcanozdemir.github.io/lattice/getting-started/) | install, an endpoint, a first call and extraction |
 | [The client](https://muratcanozdemir.github.io/lattice/guides/client/) | rate limits, retries, cost, reusing a client |
 | [Structured extraction](https://muratcanozdemir.github.io/lattice/guides/extraction/) | `extract`, validation retries, `FailureMode` |
-| [DataFrames](https://muratcanozdemir.github.io/lattice/guides/dataframes/) | `semantic_extract`: templates, schemas, nulls, concurrency |
-| [Similarity joins](https://muratcanozdemir.github.io/lattice/guides/similarity-joins/) | `sim_join`: output, exact vs approximate, tuning recall |
+| [DataFrames](https://muratcanozdemir.github.io/lattice/guides/dataframes/) | `semantic_extract`: templates, nested schemas, nulls, repeated texts, concurrency |
+| [Similarity joins](https://muratcanozdemir.github.io/lattice/guides/similarity-joins/) | `semantic_embed`, then `sim_join`: output, exact vs approximate, tuning recall |
 | [Snapshots](https://muratcanozdemir.github.io/lattice/guides/snapshots/) | versioned tables and rollback |
 | [Logging](https://muratcanozdemir.github.io/lattice/guides/logging/) | what is logged, at which level |
 | [API reference](https://muratcanozdemir.github.io/lattice/reference/) | every public function and class |

@@ -1,30 +1,28 @@
-"""Find near-duplicate products across two catalogues with `sim_join`.
+"""Find the same products across two catalogues by embedding similarity.
 
-    python examples/match_products.py
+    LATTICE_BASE_URL=http://localhost:8080 LATTICE_EMBEDDING_MODEL=nomic-embed-text \
+        python examples/match_products.py
 
-No LLM needed: `sim_join` works on embeddings you already have. In real
-use they come from your embedding model; to keep this runnable anywhere,
-`embed` below is a stand-in that hashes words into a vector, so texts
-sharing words come out similar.
+Both catalogues' titles are embedded with `semantic_embed` (one request per
+batch of distinct titles), then `sim_join` finds each of our products'
+closest match in theirs. Pairs above a similarity threshold are likely the
+same product; the rest need a look.
 """
 
-import hashlib
+import os
 
-import numpy as np
 import polars as pl
 
-from lattice import sim_join
+from lattice import ClientConfig, LLMClient, semantic_embed, sim_join
 
-DIM = 64
-
-
-def embed(text: str) -> list[float]:
-    """Bag-of-words stand-in for an embedding model."""
-    vector = np.zeros(DIM)
-    for word in text.lower().split():
-        vector[int(hashlib.sha256(word.encode()).hexdigest(), 16) % DIM] += 1.0
-    return vector.tolist()
-
+client = LLMClient(
+    ClientConfig(
+        base_url=os.environ.get("LATTICE_BASE_URL", "http://localhost:8080"),
+        model=os.environ.get("LATTICE_MODEL", "local"),
+        embedding_model=os.environ.get("LATTICE_EMBEDDING_MODEL", ""),
+        api_key=os.environ.get("LATTICE_API_KEY"),
+    )
+)
 
 ours = pl.DataFrame(
     {
@@ -47,39 +45,31 @@ theirs = pl.DataFrame(
         ],
     }
 )
-ours = ours.with_columns(
-    pl.col("title")
-    .map_elements(embed, return_dtype=pl.List(pl.Float64))
-    .alias("embedding")
+
+# One client for both: each call runs its own event loop and reconnects.
+ours = semantic_embed(
+    ours, text_column="title", output_column="embedding", client=client
 )
-theirs = theirs.with_columns(
-    pl.col("title")
-    .map_elements(embed, return_dtype=pl.List(pl.Float64))
-    .alias("embedding")
+theirs = semantic_embed(
+    theirs, text_column="title", output_column="embedding", client=client
 )
 
-# Exact: every pair compared, deterministic. Fine up to millions of pairs.
+# Exact: every pair compared, deterministic. Fine up to millions of pairs;
+# for a large `theirs`, method="approximate" builds an HNSW index instead.
 matches = sim_join(
     ours,
     theirs,
     left_embedding_col="embedding",
     right_embedding_col="embedding",
     k=1,
+).select("left_sku", "left_title", "right_code", "right_title", "similarity")
+print(matches)
+
+threshold = 0.8
+likely = matches.filter(pl.col("similarity") >= threshold)
+print(
+    f"{likely.height} of {matches.height} likely the same product (similarity >= {threshold})"
 )
 print(
-    matches.select("left_sku", "left_title", "right_code", "right_title", "similarity")
+    "to review:", matches.filter(pl.col("similarity") < threshold)["left_sku"].to_list()
 )
-assert matches["right_code"].to_list() == ["X-9", "X-2", "X-7"]
-
-# Approximate (HNSW): for a large right-hand table. Tuning trades speed for recall.
-approx = sim_join(
-    ours,
-    theirs,
-    left_embedding_col="embedding",
-    right_embedding_col="embedding",
-    k=1,
-    method="approximate",
-    expansion_search=64,
-)
-likely_duplicates = approx.filter(pl.col("similarity") > 0.7)
-print(f"{likely_duplicates.height} likely duplicate(s) above 0.7")
