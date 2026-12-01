@@ -73,5 +73,19 @@ jobs:
       - name: ruff
         run: uv run --no-sync ruff check --output-format=github src tests
 
+      - name: Versions agree (pyproject.toml, uv.lock, release-please manifest)
+        # release-please bumps all three in its release PR; a hand edit to one
+        # of them would make the published version differ from the tag.
+        run: |
+          python3 - <<'PY'
+          import json, sys, tomllib
+          project = tomllib.load(open("pyproject.toml", "rb"))["project"]
+          lock = [p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == project["name"]]
+          released = json.load(open(".release-please-manifest.json")).get(".")
+          print(f"pyproject={project['version']} uv.lock={lock} manifest={released}")
+          ok = lock == [project["version"]] and released in (None, project["version"])
+          sys.exit(0 if ok else "versions disagree: let release-please bump them, don't edit by hand")
+          PY
+
       - name: Check formatting
         run: uv run --no-sync black --check --target-version py311 src/lattice tests

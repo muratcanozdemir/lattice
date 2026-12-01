@@ -2,15 +2,18 @@ name: release
 
 # Tests the code at tag vX.Y.Z, builds it and publishes to the GitHub
 # release for that tag:
-#   lattice-X.Y.Z-py3-none-any.whl                wheel
-#   lattice-X.Y.Z.tar.gz                          sdist
-#   lattice-X.Y.Z.cdx.json                        CycloneDX SBOM (runtime dependencies)
-#   lattice-X.Y.Z.provenance.sigstore.json        SLSA build provenance of wheel and sdist
-#   lattice-X.Y.Z.sbom.sigstore.json              SBOM attestation of wheel and sdist
-#   SHA256SUMS                                    over all of the above
+#   lattice_polars-X.Y.Z-py3-none-any.whl          wheel
+#   lattice_polars-X.Y.Z.tar.gz                    sdist
+#   lattice_polars-X.Y.Z.cdx.json                  CycloneDX SBOM (runtime dependencies)
+#   lattice_polars-X.Y.Z.provenance.sigstore.json  SLSA build provenance of wheel and sdist
+#   lattice_polars-X.Y.Z.sbom.sigstore.json        SBOM attestation of wheel and sdist
+#   SHA256SUMS                                     over all of the above
+# The wheel and sdist are then published to PyPI as lattice-polars by
+# release-please.yml (PyPI trusted publishing does not accept uploads from a
+# reusable workflow such as this one).
 # Every attestation is verified with `gh attestation verify` before
 # publishing. To check a download:
-#   gh attestation verify lattice-X.Y.Z-py3-none-any.whl --repo muratcanozdemir/lattice
+#   gh attestation verify lattice_polars-X.Y.Z-py3-none-any.whl --repo muratcanozdemir/lattice
 #
 # release-please (.github/workflows/release-please.yml) calls this workflow
 # with the tag it has just created, because tags pushed with the workflow
@@ -39,6 +42,7 @@ concurrency:
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
   CYCLONEDX_BOM_VERSION: 9.0.1
+  TWINE_VERSION: 7.0.0
 
 jobs:
   # The tagged code must pass the same checks as CI, on every supported
@@ -130,10 +134,14 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           uv build --out-dir dist
-          for f in "lattice-$VERSION-py3-none-any.whl" "lattice-$VERSION.tar.gz"; do
+          for f in "lattice_polars-$VERSION-py3-none-any.whl" "lattice_polars-$VERSION.tar.gz"; do
             test -f "dist/$f" || { echo "::error::expected dist/$f"; ls -l dist; exit 1; }
           done
           ls -l dist
+
+      - name: Check package metadata
+        # what PyPI will render and accept: README markup, required fields
+        run: uvx --from "twine==$TWINE_VERSION" twine check --strict dist/*
 
       - name: SBOM (runtime dependencies only)
         # outside dist/, so it is not itself a subject of the attestations
@@ -146,7 +154,7 @@ jobs:
             --spec-version 1.6 \
             --output-format JSON \
             --output-reproducible \
-            --output-file "sbom/lattice-$VERSION.cdx.json" \
+            --output-file "sbom/lattice_polars-$VERSION.cdx.json" \
             --pyproject pyproject.toml \
             --mc-type library
 
@@ -161,7 +169,7 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/*
-          sbom-path: sbom/lattice-${{ steps.version.outputs.version }}.cdx.json
+          sbom-path: sbom/lattice_polars-${{ steps.version.outputs.version }}.cdx.json
 
       - name: Verify attestations
         env:
@@ -170,9 +178,9 @@ jobs:
           SBOM_BUNDLE: ${{ steps.sbom.outputs.bundle-path }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          mv "sbom/lattice-$VERSION.cdx.json" dist/
-          cp "$PROVENANCE_BUNDLE" "dist/lattice-$VERSION.provenance.sigstore.json"
-          cp "$SBOM_BUNDLE" "dist/lattice-$VERSION.sbom.sigstore.json"
+          mv "sbom/lattice_polars-$VERSION.cdx.json" dist/
+          cp "$PROVENANCE_BUNDLE" "dist/lattice_polars-$VERSION.provenance.sigstore.json"
+          cp "$SBOM_BUNDLE" "dist/lattice_polars-$VERSION.sbom.sigstore.json"
           # signed by this workflow, from this ref and commit, on a GitHub-hosted
           # runner; checked against the attestations API and the published bundles
           common=(--repo "$GITHUB_REPOSITORY"
@@ -180,9 +188,9 @@ jobs:
                   --source-ref "$GITHUB_REF"
                   --source-digest "$GITHUB_SHA"
                   --deny-self-hosted-runners)
-          for subject in "dist/lattice-$VERSION-py3-none-any.whl" "dist/lattice-$VERSION.tar.gz"; do
-            for check in "https://slsa.dev/provenance/v1 dist/lattice-$VERSION.provenance.sigstore.json" \
-                         "https://cyclonedx.org/bom dist/lattice-$VERSION.sbom.sigstore.json"; do
+          for subject in "dist/lattice_polars-$VERSION-py3-none-any.whl" "dist/lattice_polars-$VERSION.tar.gz"; do
+            for check in "https://slsa.dev/provenance/v1 dist/lattice_polars-$VERSION.provenance.sigstore.json" \
+                         "https://cyclonedx.org/bom dist/lattice_polars-$VERSION.sbom.sigstore.json"; do
               read -r predicate bundle <<<"$check"
               gh attestation verify "$subject" "${common[@]}" --predicate-type "$predicate"
               gh attestation verify "$subject" "${common[@]}" --predicate-type "$predicate" --bundle "$bundle"
