@@ -153,10 +153,23 @@ jobs:
           uvx --from "cyclonedx-bom==$CYCLONEDX_BOM_VERSION" cyclonedx-py environment .venv \
             --spec-version 1.6 \
             --output-format JSON \
-            --output-reproducible \
             --output-file "sbom/lattice_polars-$VERSION.cdx.json" \
             --pyproject pyproject.toml \
             --mc-type library
+
+      - name: Check the SBOM is one actions/attest accepts
+        # actions/attest requires bomFormat, specVersion and serialNumber
+        # (cyclonedx-py's --output-reproducible leaves serialNumber out,
+        # which failed the v0.1.0 release); fail here with a clear message.
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          bom = json.load(open(f"sbom/lattice_polars-{os.environ['VERSION']}.cdx.json"))
+          missing = [k for k in ("bomFormat", "specVersion", "serialNumber") if not bom.get(k)]
+          sys.exit(f"SBOM lacks {missing}" if missing else 0)
+          PY
 
       - name: Attest build provenance
         id: provenance

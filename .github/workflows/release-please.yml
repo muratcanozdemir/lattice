@@ -11,6 +11,16 @@ name: Release Please
 on:
   push:
     branches: [main]
+  # Build, attest, attach and publish an existing tag again, e.g. after a
+  # release run failed. Runs this workflow (so PyPI trusted publishing
+  # accepts it) on the tag's code; release.yml checks the tag matches the
+  # version in pyproject.toml.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag vX.Y.Z to release
+        required: true
+        type: string
 
 permissions: {}
 
@@ -20,6 +30,7 @@ concurrency:
 
 jobs:
   release-please:
+    if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -56,7 +67,10 @@ jobs:
 
   release:
     needs: release-please
-    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    # release-please is skipped on a dispatch: run anyway, for the given tag
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch'
+      || needs.release-please.outputs.release_created == 'true') }}
     permissions:
       contents: write
       id-token: write          # attestations in release.yml
@@ -64,7 +78,7 @@ jobs:
       artifact-metadata: write
     uses: ./.github/workflows/release.yml
     with:
-      tag: ${{ needs.release-please.outputs.tag_name }}
+      tag: ${{ inputs.tag || needs.release-please.outputs.tag_name }}
 
   # PyPI trusted publishing (OIDC, no stored token). It has to run here:
   # PyPI matches the top-level workflow and does not accept uploads from a
@@ -73,7 +87,7 @@ jobs:
   # workflow release-please.yml, environment pypi.
   pypi:
     needs: [release-please, release]
-    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -90,7 +104,7 @@ jobs:
       - name: Only the wheel and sdist, versioned as the tag
         # PyPI versions can't be reused: check before uploading
         env:
-          TAG: ${{ needs.release-please.outputs.tag_name }}
+          TAG: ${{ inputs.tag || needs.release-please.outputs.tag_name }}
         run: |
           version=${TAG#v}
           mkdir dist
