@@ -21,6 +21,8 @@ import asyncio
 import random
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -29,6 +31,29 @@ from lattice.metrics import MetricsCollector
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    """Seconds the server asked us to wait, from a Retry-After header in
+    either form (delta-seconds or HTTP-date). None if absent or unparseable;
+    a date in the past means 0."""
+    value = response.headers.get("retry-after")
+    if value is None:
+        return None
+    value = value.strip()
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - datetime.now(UTC)).total_seconds()
+    if seconds != seconds:  # NaN
+        return None
+    return max(0.0, seconds)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -104,6 +129,9 @@ class ClientConfig:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_retries: int = 3
     backoff_base_seconds: float = 1.0
+    # A retryable response's Retry-After header is honoured up to this many
+    # seconds; asking for longer fails the call instead of waiting.
+    max_retry_after_seconds: float = 60.0
     # USD per 1K tokens, (prompt, completion). None disables cost tracking.
     price_per_1k: tuple[float, float] | None = None
 
@@ -122,10 +150,9 @@ class ClientConfig:
             )
         if self.max_retries < 0:
             raise ValueError(f"max_retries must be >= 0, got {self.max_retries}")
-        if not self.backoff_base_seconds >= 0:
-            raise ValueError(
-                f"backoff_base_seconds must be >= 0, got {self.backoff_base_seconds}"
-            )
+        for name in ("backoff_base_seconds", "max_retry_after_seconds"):
+            if not getattr(self, name) >= 0:
+                raise ValueError(f"{name} must be >= 0, got {getattr(self, name)}")
         if self.price_per_1k is not None and not all(
             price >= 0 for price in self.price_per_1k
         ):
@@ -254,6 +281,7 @@ class LLMClient:
     async def _request_with_retry(self, payload: dict[str, Any]) -> dict[str, Any]:
         last_exc: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
+            retry_after: float | None = None
             try:
                 resp = await self._http.post("/v1/chat/completions", json=payload)
                 if (
@@ -286,6 +314,7 @@ class LLMClient:
                 if status is not None and status not in RETRYABLE_STATUS_CODES:
                     raise LLMError(f"non-retryable status {status}: {exc}") from exc
                 last_exc = exc
+                retry_after = _retry_after_seconds(exc.response)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
             else:
@@ -294,6 +323,16 @@ class LLMClient:
                 break
             sleep_for = self.config.backoff_base_seconds * (2**attempt)
             sleep_for += random.uniform(0, sleep_for * 0.1)  # jitter
+            if retry_after is not None:
+                # The server knows when it will take requests again: never
+                # retry sooner than it asked, and don't wait beyond the cap.
+                if retry_after > self.config.max_retry_after_seconds:
+                    raise LLMError(
+                        f"server asked to retry after {retry_after:.0f}s, more "
+                        f"than max_retry_after_seconds="
+                        f"{self.config.max_retry_after_seconds:g}: {last_exc}"
+                    ) from last_exc
+                sleep_for = max(sleep_for, retry_after)
             await asyncio.sleep(sleep_for)
         raise LLMError(
             f"request failed after {self.config.max_retries + 1} attempts: {last_exc}"

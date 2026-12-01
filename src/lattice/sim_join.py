@@ -146,25 +146,21 @@ def _assemble(
     left_prefix: str,
     right_prefix: str,
 ) -> pl.DataFrame:
-    left_dicts = left.to_dicts()
-    right_dicts = right.to_dicts()
-    out_rows: list[dict[str, object]] = []
-    for i, ldict in enumerate(left_dicts):
-        idxs = top_idx_per_row[i]
-        sims = top_sim_per_row[i]
-        for ridx, sim in zip(idxs, sims, strict=True):
-            combined: dict[str, object] = {
-                f"{left_prefix}{key}": val for key, val in ldict.items()
-            }
-            combined.update(
-                {
-                    f"{right_prefix}{key}": val
-                    for key, val in right_dicts[int(ridx)].items()
-                }
-            )
-            combined[similarity_col] = float(sim)
-            out_rows.append(combined)
-    return pl.DataFrame(out_rows)
+    """One output row per (left row, matched right row), built by gathering
+    rows of each side by index - no per-row Python objects, and every
+    column keeps its dtype."""
+    counts = np.fromiter((len(idx) for idx in top_idx_per_row), dtype=np.int64)
+    left_rows = np.repeat(np.arange(len(top_idx_per_row), dtype=np.int64), counts)
+    right_rows = np.concatenate(top_idx_per_row).astype(np.int64, copy=False)
+    sims = np.concatenate(top_sim_per_row).astype(np.float64, copy=False)
+    return pl.concat(
+        [
+            left[left_rows].select(pl.all().name.prefix(left_prefix)),
+            right[right_rows].select(pl.all().name.prefix(right_prefix)),
+            pl.DataFrame({similarity_col: sims}),
+        ],
+        how="horizontal",
+    )
 
 
 def _sim_join_exact_chunked(
