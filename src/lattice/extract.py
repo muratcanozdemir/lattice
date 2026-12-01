@@ -21,12 +21,15 @@ Two distinct failure classes are handled differently:
 from __future__ import annotations
 
 import json
+import logging
 from enum import Enum
 from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from lattice.client import LLMClient
+
+logger = logging.getLogger(__name__)
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
@@ -137,6 +140,13 @@ async def extract(
             return _parse_and_validate(result.text, schema)
         except (json.JSONDecodeError, ValidationError) as exc:
             last_error_str = str(exc)
+            logger.debug(
+                "%s: response failed validation (attempt %d of %d): %s",
+                schema.__name__,
+                attempt + 1,
+                max_validation_retries + 1,
+                last_error_str.splitlines()[0] if last_error_str else "",
+            )
             if attempt >= max_validation_retries:
                 break
             messages.append({"role": "assistant", "content": result.text})
@@ -150,6 +160,11 @@ async def extract(
             )
 
     if failure_mode is FailureMode.NONE:
+        logger.info(
+            "%s: no valid response after %d attempts, returning None",
+            schema.__name__,
+            max_validation_retries + 1,
+        )
         return None
     raise ExtractionError(
         f"extraction failed validation after {max_validation_retries + 1} attempts",

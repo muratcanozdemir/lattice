@@ -1,3 +1,5 @@
+import logging
+
 from lattice.client import ChatResult, ClientConfig, LLMClient, LLMError, Usage
 from lattice.extract import ExtractionError, FailureMode, extract
 from lattice.metrics import MetricsCollector, PipelineMetrics
@@ -24,3 +26,7 @@ __all__ = [
     "sim_join",
     "write_snapshot",
 ]
+
+# A library logs, the application decides where it goes: without logging
+# configured, lattice prints nothing.
+logging.getLogger(__name__).addHandler(logging.NullHandler())

@@ -21,6 +21,7 @@ without a completion gives its whole reservation back.
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import time
 from collections.abc import Mapping, Sequence
@@ -32,6 +33,8 @@ from typing import Any
 import httpx
 
 from lattice.metrics import MetricsCollector
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -60,6 +63,13 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
     return max(0.0, seconds)
 
 
+def _describe(exc: BaseException | None) -> str:
+    """Short reason for a failed attempt: the status code, or the error type."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__ if exc is not None else "unknown error"
+
+
 def _estimate_tokens(text: str) -> int:
     """Cheap chars/4 heuristic. Reserved capacity only, never billed."""
     return max(1, len(text) // 4)
@@ -68,7 +78,8 @@ def _estimate_tokens(text: str) -> int:
 class _TokenBucket:
     """Continuous-refill token bucket. capacity == per-minute limit."""
 
-    def __init__(self, capacity: float) -> None:
+    def __init__(self, capacity: float, name: str = "bucket") -> None:
+        self.name = name
         self.capacity = capacity
         self._tokens = capacity
         self._last_refill = time.monotonic()
@@ -86,6 +97,13 @@ class _TokenBucket:
         if amount > self.capacity:
             # Can't ever satisfy this from a bucket this size; don't deadlock,
             # just let it through. Caller's estimate was wrong or limit is too low.
+            logger.warning(
+                "request needs %.0f %s, more than the whole limit of %.0f per "
+                "minute: sending it without throttling",
+                amount,
+                self.name,
+                self.capacity,
+            )
             return
         while True:
             async with self._lock:
@@ -95,6 +113,7 @@ class _TokenBucket:
                     return
                 deficit = amount - self._tokens
                 wait = deficit / (self.capacity / 60.0)
+            logger.debug("rate limit: waiting %.2fs for %s capacity", wait, self.name)
             await asyncio.sleep(wait)
 
     def adjust(self, delta: float) -> None:
@@ -171,8 +190,8 @@ class LLMClient:
     ) -> None:
         self.config = config
         self.metrics = metrics
-        self._rpm_bucket = _TokenBucket(config.rpm)
-        self._tpm_bucket = _TokenBucket(config.tpm)
+        self._rpm_bucket = _TokenBucket(config.rpm, name="requests")
+        self._tpm_bucket = _TokenBucket(config.tpm, name="tokens")
         self._semaphore = asyncio.Semaphore(config.max_concurrency)
         headers = {"Content-Type": "application/json"}
         if config.api_key:
@@ -350,6 +369,14 @@ class LLMClient:
                         f"{self.config.max_retry_after_seconds:g}: {last_exc}"
                     ) from last_exc
                 sleep_for = max(sleep_for, retry_after)
+            logger.warning(
+                "attempt %d of %d failed (%s): retrying in %.1fs%s",
+                attempt + 1,
+                self.config.max_retries + 1,
+                _describe(last_exc),
+                sleep_for,
+                " as the server asked" if retry_after is not None else "",
+            )
             await asyncio.sleep(sleep_for)
         raise LLMError(
             f"request failed after {self.config.max_retries + 1} attempts: {last_exc}"
