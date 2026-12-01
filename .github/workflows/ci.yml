@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release-please.yml dispatches this on the release pull request's branch:
+  # pull_request runs do not start for a pull request opened with the
+  # workflow token, but dispatched runs do.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,9 +18,43 @@ concurrency:
 
 jobs:
   test:
+    name: test (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # every version requires-python (>=3.11) admits
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install "$UV_PYTHON"
+
+      - name: Sync dependencies (dev group, lockfile must be current)
+        run: uv sync --locked --group dev
+
+      - name: mypy --strict
+        run: uv run --no-sync mypy --strict src/lattice
+
+      - name: pytest
+        run: uv run --no-sync pytest -v
+
+  format:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -26,14 +64,8 @@ jobs:
       - name: Install Python
         run: uv python install
 
-      - name: Sync dependencies (dev group)
-        run: uv sync --group dev
-
-      - name: mypy --strict
-        run: uv run mypy --strict src/lattice
-
-      - name: pytest
-        run: uv run pytest -v
+      - name: Sync dependencies (dev group, lockfile must be current)
+        run: uv sync --locked --group dev
 
       - name: Check formatting
-        run: uv run black --check --target-version py311 src/lattice tests
+        run: uv run --no-sync black --check --target-version py311 src/lattice tests
