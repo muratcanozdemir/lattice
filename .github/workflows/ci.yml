@@ -71,7 +71,10 @@ jobs:
         run: uv sync --locked --group dev
 
       - name: ruff
-        run: uv run --no-sync ruff check --output-format=github src tests
+        run: uv run --no-sync ruff check --output-format=github src tests examples
+
+      - name: Docs build (strict, so broken links and anchors fail)
+        run: uvx --with mkdocs-techdocs-core mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
 
       - name: Versions agree (pyproject.toml, uv.lock, release-please manifest)
         # release-please bumps all three in its release PR; a hand edit to one
@@ -88,4 +91,4 @@ jobs:
           PY
 
       - name: Check formatting
-        run: uv run --no-sync black --check --target-version py311 src/lattice tests
+        run: uv run --no-sync black --check --target-version py311 src/lattice tests examples
