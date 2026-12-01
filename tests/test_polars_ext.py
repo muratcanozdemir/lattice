@@ -542,6 +542,7 @@ async def _run_with(df, handler, *, max_concurrency, **kwargs):
     with respx.mock(base_url=BASE, assert_all_called=False) as mock:
         route = mock.post("/v1/chat/completions").mock(side_effect=handler)
         async with LLMClient(_config_with(max_concurrency)) as client:
+            outcome: pl.DataFrame | Exception
             try:
                 outcome = await semantic_extract_async(
                     df,

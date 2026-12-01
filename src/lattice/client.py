@@ -21,8 +21,10 @@ without a completion gives its whole reservation back.
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -31,6 +33,8 @@ from typing import Any
 import httpx
 
 from lattice.metrics import MetricsCollector
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -59,6 +63,13 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
     return max(0.0, seconds)
 
 
+def _describe(exc: BaseException | None) -> str:
+    """Short reason for a failed attempt: the status code, or the error type."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__ if exc is not None else "unknown error"
+
+
 def _estimate_tokens(text: str) -> int:
     """Cheap chars/4 heuristic. Reserved capacity only, never billed."""
     return max(1, len(text) // 4)
@@ -67,7 +78,8 @@ def _estimate_tokens(text: str) -> int:
 class _TokenBucket:
     """Continuous-refill token bucket. capacity == per-minute limit."""
 
-    def __init__(self, capacity: float) -> None:
+    def __init__(self, capacity: float, name: str = "bucket") -> None:
+        self.name = name
         self.capacity = capacity
         self._tokens = capacity
         self._last_refill = time.monotonic()
@@ -85,6 +97,13 @@ class _TokenBucket:
         if amount > self.capacity:
             # Can't ever satisfy this from a bucket this size; don't deadlock,
             # just let it through. Caller's estimate was wrong or limit is too low.
+            logger.warning(
+                "request needs %.0f %s, more than the whole limit of %.0f per "
+                "minute: sending it without throttling",
+                amount,
+                self.name,
+                self.capacity,
+            )
             return
         while True:
             async with self._lock:
@@ -94,7 +113,12 @@ class _TokenBucket:
                     return
                 deficit = amount - self._tokens
                 wait = deficit / (self.capacity / 60.0)
+            logger.debug("rate limit: waiting %.2fs for %s capacity", wait, self.name)
             await asyncio.sleep(wait)
+
+    def new_lock(self) -> None:
+        """A fresh lock for a new event loop; the level carries over."""
+        self._lock = asyncio.Lock()
 
     def adjust(self, delta: float) -> None:
         """Reconcile a prior reservation against actual usage. delta can be negative."""
@@ -163,27 +187,76 @@ class ClientConfig:
 
 
 class LLMClient:
-    """Async chat-completion client. One instance per provider/model."""
+    """Async chat-completion client. One instance per provider/model.
+
+    `aclose()` (or leaving `async with`) releases the client's connections;
+    the client stays usable and reconnects on its next call. So one client
+    can serve several event loops one after another - several sync
+    semantic_extract() calls, say, each of which runs its own asyncio.run
+    and releases the connections when it ends - keeping its rate-limit
+    budgets across them. It can't be shared by two loops running at once.
+    """
 
     def __init__(
         self, config: ClientConfig, *, metrics: MetricsCollector | None = None
     ) -> None:
         self.config = config
         self.metrics = metrics
-        self._rpm_bucket = _TokenBucket(config.rpm)
-        self._tpm_bucket = _TokenBucket(config.tpm)
+        self._rpm_bucket = _TokenBucket(config.rpm, name="requests")
+        self._tpm_bucket = _TokenBucket(config.tpm, name="tokens")
         self._semaphore = asyncio.Semaphore(config.max_concurrency)
-        headers = {"Content-Type": "application/json"}
-        if config.api_key:
-            headers["Authorization"] = f"Bearer {config.api_key}"
-        self._http = httpx.AsyncClient(
-            base_url=config.base_url.rstrip("/"),
-            headers=headers,
-            timeout=config.timeout_seconds,
-        )
+        # The connection pool, opened on first use, and the loop it, the
+        # semaphore and the bucket locks belong to.
+        self._http: httpx.AsyncClient | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _connection(self) -> httpx.AsyncClient:
+        """The connection pool for the running loop, opening one if needed."""
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            if self._loop is not None and self._loop.is_running():
+                raise RuntimeError(
+                    "this LLMClient is in use by another event loop that is "
+                    "still running; create one client per event loop"
+                )
+            if self._http is not None:
+                logger.warning(
+                    "the event loop this client last ran on ended without "
+                    "aclose(): its connections could not be closed"
+                )
+                self._http = None
+            # semaphores and locks are tied to the loop they are used on
+            self._semaphore = asyncio.Semaphore(self.config.max_concurrency)
+            self._rpm_bucket.new_lock()
+            self._tpm_bucket.new_lock()
+            self._loop = loop
+        if self._http is None:
+            headers = {"Content-Type": "application/json"}
+            if self.config.api_key:
+                headers["Authorization"] = f"Bearer {self.config.api_key}"
+            self._http = httpx.AsyncClient(
+                base_url=self.config.base_url.rstrip("/"),
+                headers=headers,
+                timeout=self.config.timeout_seconds,
+            )
+        return self._http
 
     async def aclose(self) -> None:
-        await self._http.aclose()
+        """Close the client's connections. The client remains usable: its
+        next call opens new ones."""
+        if self._http is None:
+            return
+        if self._loop is not asyncio.get_running_loop():
+            if self._loop is not None and self._loop.is_running():
+                raise RuntimeError(
+                    "this LLMClient's connections belong to another event "
+                    "loop that is still running; close it from that loop"
+                )
+            # opened on a loop that has ended: nothing can close them now
+            self._http = None
+            return
+        http, self._http = self._http, None
+        await http.aclose()
 
     async def __aenter__(self) -> LLMClient:
         return self
@@ -193,14 +266,17 @@ class LLMClient:
 
     async def acomplete(
         self,
-        messages: list[dict[str, str]],
+        messages: Sequence[Mapping[str, Any]],
         *,
         temperature: float = 0.0,
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
         extra_body: dict[str, Any] | None = None,
     ) -> ChatResult:
-        prompt_text = " ".join(m.get("content") or "" for m in messages)
+        http = self._connection()
+        # content may be None (an assistant turn with only tool calls) or a
+        # list of parts; it only feeds the token estimate here.
+        prompt_text = " ".join(str(m.get("content") or "") for m in messages)
         reserved = float(_estimate_tokens(prompt_text) + (max_tokens or 512))
 
         # rpm is taken per attempt, in _request_with_retry: every retry is
@@ -209,7 +285,7 @@ class LLMClient:
 
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "messages": messages,
+            "messages": [dict(m) for m in messages],
             "temperature": temperature,
         }
         if max_tokens is not None:
@@ -219,16 +295,22 @@ class LLMClient:
         if extra_body:
             payload.update(extra_body)
 
-        async with self._semaphore:
-            try:
-                data = await self._request_with_retry(payload)
-            except LLMError:
-                # No completion came back, so none of the reserved tokens
-                # were used: give them back for other calls.
-                self._tpm_bucket.adjust(-reserved)
-                if self.metrics is not None:
-                    await self.metrics.record_failure()
-                raise
+        try:
+            async with self._semaphore:
+                data = await self._request_with_retry(http, payload)
+        except asyncio.CancelledError:
+            # Cancelled before a completion came back (waiting for a slot,
+            # mid-request or mid-backoff): not a failed call, but the
+            # reserved tokens were never used either.
+            self._tpm_bucket.adjust(-reserved)
+            raise
+        except LLMError:
+            # No completion came back, so none of the reserved tokens were
+            # used: give them back for other calls.
+            self._tpm_bucket.adjust(-reserved)
+            if self.metrics is not None:
+                await self.metrics.record_failure()
+            raise
 
         try:
             text, model, usage = self._parse_response(data)
@@ -285,13 +367,15 @@ class LLMClient:
         )
         return text, data.get("model") or self.config.model, usage
 
-    async def _request_with_retry(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _request_with_retry(
+        self, http: httpx.AsyncClient, payload: dict[str, Any]
+    ) -> dict[str, Any]:
         last_exc: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
             retry_after: float | None = None
             await self._rpm_bucket.acquire(1.0)
             try:
-                resp = await self._http.post("/v1/chat/completions", json=payload)
+                resp = await http.post("/v1/chat/completions", json=payload)
                 if (
                     resp.status_code >= 400
                     and resp.status_code not in RETRYABLE_STATUS_CODES
@@ -341,6 +425,14 @@ class LLMClient:
                         f"{self.config.max_retry_after_seconds:g}: {last_exc}"
                     ) from last_exc
                 sleep_for = max(sleep_for, retry_after)
+            logger.warning(
+                "attempt %d of %d failed (%s): retrying in %.1fs%s",
+                attempt + 1,
+                self.config.max_retries + 1,
+                _describe(last_exc),
+                sleep_for,
+                " as the server asked" if retry_after is not None else "",
+            )
             await asyncio.sleep(sleep_for)
         raise LLMError(
             f"request failed after {self.config.max_retries + 1} attempts: {last_exc}"

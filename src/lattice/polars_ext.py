@@ -29,6 +29,7 @@ semantic_extract_async() directly and await it instead.
 from __future__ import annotations
 
 import asyncio
+import logging
 import string
 import types
 import typing
@@ -39,6 +40,8 @@ from pydantic import BaseModel
 
 from lattice.client import LLMClient
 from lattice.extract import FailureMode, extract
+
+logger = logging.getLogger(__name__)
 
 _PRIMITIVE_DTYPE_MAP: dict[type, pl.DataType] = {
     str: pl.Utf8(),
@@ -159,12 +162,14 @@ async def semantic_extract_async(
     # One iterator shared by all workers: next() never awaits, so each row
     # is handed to exactly one worker.
     rows = iter(enumerate(texts))
+    started = 0
 
     async def _worker() -> None:
-        nonlocal first_error
+        nonlocal first_error, started
         for index, text in rows:
             if first_error is not None:
                 return
+            started += 1
             try:
                 results[index] = await _one(text)
             # Any error stops the batch; it is re-raised once every worker
@@ -172,12 +177,28 @@ async def semantic_extract_async(
             except Exception as exc:
                 if first_error is None:
                     first_error = exc
+                    logger.warning(
+                        "row %d failed (%s): stopping, %d of %d rows not started",
+                        index,
+                        type(exc).__name__,
+                        len(texts) - started,
+                        len(texts),
+                    )
                 return
 
     workers = min(client.config.max_concurrency, len(texts))
     await asyncio.gather(*(_worker() for _ in range(workers)))
     if first_error is not None:
         raise first_error
+    null_inputs = sum(text is None for text in texts)
+    logger.info(
+        "%s: %d rows, %d extracted, %d null input, %d without a valid response",
+        output_column,
+        len(texts),
+        sum(result is not None for result in results),
+        null_inputs,
+        sum(result is None for result in results) - null_inputs,
+    )
 
     dicts = [_model_to_dict(r, schema) for r in results]
     struct_series = pl.Series(output_column, dicts, dtype=_struct_dtype(schema))
@@ -198,16 +219,23 @@ def semantic_extract(
 ) -> pl.DataFrame:
     """Sync convenience wrapper. Raises RuntimeError if called from inside
     a running event loop - use semantic_extract_async() there instead."""
-    return asyncio.run(
-        semantic_extract_async(
-            df,
-            text_column=text_column,
-            output_column=output_column,
-            client=client,
-            schema=schema,
-            prompt_template=prompt_template,
-            failure_mode=failure_mode,
-            max_validation_retries=max_validation_retries,
-            system_prompt=system_prompt,
-        )
-    )
+
+    async def _run() -> pl.DataFrame:
+        try:
+            return await semantic_extract_async(
+                df,
+                text_column=text_column,
+                output_column=output_column,
+                client=client,
+                schema=schema,
+                prompt_template=prompt_template,
+                failure_mode=failure_mode,
+                max_validation_retries=max_validation_retries,
+                system_prompt=system_prompt,
+            )
+        finally:
+            # This loop ends here: release its connections. The client
+            # stays usable and reconnects on its next call.
+            await client.aclose()
+
+    return asyncio.run(_run())

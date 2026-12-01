@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "lattice"
+name = "lattice-polars"
 version = "0.0.0"
 description = "Thin, dependency-minimal semantic dataframe ops over Polars. No platform."
 readme = "README.md"
@@ -22,7 +22,7 @@ packages = ["src/lattice"]
 
 [tool.hatch.build.targets.sdist]
 # the source and its tests, not the repository's CI, catalog and notes
-include = ["src/lattice", "tests", "README.md", "LICENSE", "uv.lock"]
+include = ["src/lattice", "tests", "docs", "examples", "README.md", "LICENSE", "uv.lock"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

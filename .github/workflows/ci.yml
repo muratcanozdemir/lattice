@@ -46,6 +46,9 @@ jobs:
       - name: mypy --strict
         run: uv run --no-sync mypy --strict src/lattice
 
+      - name: mypy on the tests (bodies checked, annotations not required)
+        run: uv run --no-sync mypy --check-untyped-defs tests
+
       - name: pytest (coverage floor 99%)
         run: uv run --no-sync pytest -v --cov-fail-under=99
 
@@ -68,7 +71,24 @@ jobs:
         run: uv sync --locked --group dev
 
       - name: ruff
-        run: uv run --no-sync ruff check --output-format=github src tests
+        run: uv run --no-sync ruff check --output-format=github src tests examples
+
+      - name: Docs build (strict, so broken links and anchors fail)
+        run: uvx --with mkdocs-techdocs-core mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
+      - name: Versions agree (pyproject.toml, uv.lock, release-please manifest)
+        # release-please bumps all three in its release PR; a hand edit to one
+        # of them would make the published version differ from the tag.
+        run: |
+          python3 - <<'PY'
+          import json, sys, tomllib
+          project = tomllib.load(open("pyproject.toml", "rb"))["project"]
+          lock = [p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == project["name"]]
+          released = json.load(open(".release-please-manifest.json")).get(".")
+          print(f"pyproject={project['version']} uv.lock={lock} manifest={released}")
+          ok = lock == [project["version"]] and released in (None, project["version"])
+          sys.exit(0 if ok else "versions disagree: let release-please bump them, don't edit by hand")
+          PY
 
       - name: Check formatting
-        run: uv run --no-sync black --check --target-version py311 src/lattice tests
+        run: uv run --no-sync black --check --target-version py311 src/lattice tests examples
