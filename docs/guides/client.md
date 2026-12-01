@@ -23,7 +23,7 @@ config = ClientConfig(
     max_retries=3,
     backoff_base_seconds=1.0,
     max_retry_after_seconds=60,
-    price_per_1k=(0.15, 0.60),
+    price_per_1k=(0.00015, 0.0006),   # gpt-4o-mini: $0.15 / $0.60 per million
 )
 ```
 
@@ -39,7 +39,7 @@ config = ClientConfig(
 | `max_retries` | `3` | retries after the first attempt, for retryable failures |
 | `backoff_base_seconds` | `1.0` | first retry's wait; doubles each retry, plus up to 10% jitter |
 | `max_retry_after_seconds` | `60` | the longest `Retry-After` wait honoured; a longer one fails the call |
-| `price_per_1k` | `None` | USD per 1,000 (prompt, completion) tokens. None: no cost is computed. |
+| `price_per_1k` | `None` | USD per 1,000 (prompt, completion) tokens — providers usually quote per million, so divide by 1,000. None: no cost is computed. |
 | `embedding_model` | `""` | the model [`aembed`](#embeddings-aembed) asks for; empty uses `model` |
 | `embedding_price_per_1k` | `None` | USD per 1,000 tokens embedded. None: embeddings have no cost. |
 
@@ -157,7 +157,7 @@ async def main():
         base_url="http://localhost:8080",
         model="local",
         embedding_model="nomic-embed-text",   # if the embedding model differs
-        embedding_price_per_1k=0.02,
+        embedding_price_per_1k=0.00002,   # text-embedding-3-small: $0.02 per million
     )
     async with LLMClient(config) as client:
         result = await client.aembed(["a cat on a mat", "rocket engines"])
@@ -191,7 +191,7 @@ from lattice import ClientConfig, LLMClient, MetricsCollector
 
 async def main():
     collector = MetricsCollector()
-    config = ClientConfig(base_url="http://localhost:8080", model="local", price_per_1k=(0.15, 0.60))
+    config = ClientConfig(base_url="http://localhost:8080", model="local", price_per_1k=(0.00015, 0.0006))
     async with LLMClient(config, metrics=collector) as client:
         for question in ["What is Polars?", "What is HNSW?"]:
             await client.acomplete([{"role": "user", "content": question}])
