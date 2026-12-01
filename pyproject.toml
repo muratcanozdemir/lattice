@@ -20,6 +20,10 @@ dependencies = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/lattice"]
 
+[tool.hatch.build.targets.sdist]
+# the source and its tests, not the repository's CI, catalog and notes
+include = ["src/lattice", "tests", "README.md", "LICENSE", "uv.lock"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
