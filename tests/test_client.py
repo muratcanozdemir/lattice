@@ -933,3 +933,95 @@ async def test_retry_after_date_without_a_timezone_is_read_as_utc(monkeypatch):
         monkeypatch,
     )
     assert 18 <= sleeps[0] <= 20
+
+
+# --- rate limits across retries -------------------------------------------
+
+
+@pytest.fixture
+def frozen_clock(monkeypatch):
+    """A monotonic clock that only moves when the client sleeps, so bucket
+    levels and waits are exact."""
+    now = [1_000.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("lattice.client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("lattice.client.asyncio.sleep", fake_sleep)
+    return sleeps
+
+
+@pytest.mark.asyncio
+async def test_every_retry_takes_a_request_from_the_rpm_bucket(frozen_clock):
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(
+            side_effect=[
+                httpx.Response(503),
+                httpx.Response(503),
+                httpx.Response(200, json=_completion_response()),
+            ]
+        )
+        async with LLMClient(_config(rpm=10, backoff_base_seconds=0.0)) as client:
+            await client.acomplete([{"role": "user", "content": "hi"}])
+            assert client._rpm_bucket._tokens == pytest.approx(7)
+
+
+@pytest.mark.asyncio
+async def test_retries_wait_for_the_rpm_bucket(frozen_clock):
+    # rpm=2: one request every 30s once the two-request burst is spent
+    with respx.mock(base_url=BASE) as mock:
+        route = mock.post("/v1/chat/completions").mock(
+            side_effect=[
+                httpx.Response(503),
+                httpx.Response(503),
+                httpx.Response(200, json=_completion_response()),
+            ]
+        )
+        async with LLMClient(_config(rpm=2, backoff_base_seconds=0.0)) as client:
+            await client.acomplete([{"role": "user", "content": "hi"}])
+    assert route.call_count == 3
+    # two zero-length backoffs, then the third attempt waits for a token
+    assert sum(frozen_clock) == pytest.approx(30.0)
+
+
+@pytest.mark.asyncio
+async def test_failed_call_refunds_its_tpm_reservation(frozen_clock):
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(return_value=httpx.Response(400))
+        async with LLMClient(_config(tpm=1_000)) as client:
+            with pytest.raises(LLMError):
+                await client.acomplete(
+                    [{"role": "user", "content": "x" * 400}], max_tokens=100
+                )
+            assert client._tpm_bucket._tokens == pytest.approx(1_000)
+
+
+@pytest.mark.asyncio
+async def test_exhausted_retries_refund_the_tpm_reservation(frozen_clock):
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(return_value=httpx.Response(503))
+        async with LLMClient(
+            _config(tpm=1_000, max_retries=2, backoff_base_seconds=0.0)
+        ) as client:
+            with pytest.raises(LLMError):
+                await client.acomplete([{"role": "user", "content": "hi"}])
+            assert client._tpm_bucket._tokens == pytest.approx(1_000)
+            assert client._rpm_bucket._tokens == pytest.approx(10_000 - 3)
+
+
+@pytest.mark.asyncio
+async def test_malformed_completion_keeps_its_tpm_reservation(frozen_clock):
+    # the provider answered, so it may well have counted the tokens
+    with respx.mock(base_url=BASE) as mock:
+        mock.post("/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json={"choices": []})
+        )
+        async with LLMClient(_config(tpm=1_000)) as client:
+            with pytest.raises(LLMError):
+                await client.acomplete(
+                    [{"role": "user", "content": "x" * 400}], max_tokens=100
+                )
+            assert client._tpm_bucket._tokens == pytest.approx(1_000 - 200)

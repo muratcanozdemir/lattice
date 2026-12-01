@@ -6,13 +6,16 @@ request/response shape. No provider-specific branching.
 
 Rate limiting is two independent buckets (requests/min, tokens/min) rather
 than a single combined limiter, because providers enforce both
-independently and hitting either one returns a 429.
+independently and hitting either one returns a 429. Every HTTP attempt,
+retries included, takes a request from the rpm bucket: the provider counts
+each one.
 
 Token-per-minute accounting is necessarily approximate before a response
 arrives: prompt tokens are estimated via a cheap heuristic and reserved
 up front, then the bucket is reconciled against actual usage once the
 response lands. This under- or over-reserves slightly but converges over
-a session; it is not exact, and is not meant to be.
+a session; it is not exact, and is not meant to be. A call that fails
+without a completion gives its whole reservation back.
 """
 
 from __future__ import annotations
@@ -200,7 +203,8 @@ class LLMClient:
         prompt_text = " ".join(m.get("content") or "" for m in messages)
         reserved = float(_estimate_tokens(prompt_text) + (max_tokens or 512))
 
-        await self._rpm_bucket.acquire(1.0)
+        # rpm is taken per attempt, in _request_with_retry: every retry is
+        # a request the provider counts.
         await self._tpm_bucket.acquire(reserved)
 
         payload: dict[str, Any] = {
@@ -219,6 +223,9 @@ class LLMClient:
             try:
                 data = await self._request_with_retry(payload)
             except LLMError:
+                # No completion came back, so none of the reserved tokens
+                # were used: give them back for other calls.
+                self._tpm_bucket.adjust(-reserved)
                 if self.metrics is not None:
                     await self.metrics.record_failure()
                 raise
@@ -282,6 +289,7 @@ class LLMClient:
         last_exc: Exception | None = None
         for attempt in range(self.config.max_retries + 1):
             retry_after: float | None = None
+            await self._rpm_bucket.acquire(1.0)
             try:
                 resp = await self._http.post("/v1/chat/completions", json=payload)
                 if (
