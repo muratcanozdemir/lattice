@@ -9,6 +9,23 @@ description = "Thin, dependency-minimal semantic dataframe ops over Polars. No p
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
+authors = [{ name = "Murat Can Ozdemir" }]
+keywords = ["polars", "llm", "structured-output", "extraction", "embeddings", "similarity-join", "hnsw", "openai-compatible"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
 dependencies = [
     "polars>=2.2.0",
     "pydantic>=2.14.4",
@@ -16,6 +33,12 @@ dependencies = [
     "numpy>=2.4.6",
     "usearch>=2.26.6",
 ]
+
+[project.urls]
+Documentation = "https://muratcanozdemir.github.io/lattice/"
+Repository = "https://github.com/muratcanozdemir/lattice"
+Changelog = "https://github.com/muratcanozdemir/lattice/blob/main/CHANGELOG.md"
+Issues = "https://github.com/muratcanozdemir/lattice/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lattice"]

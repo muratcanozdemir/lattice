@@ -1,4 +1,5 @@
 site_name: lattice
+site_url: https://muratcanozdemir.github.io/lattice/
 repo_url: https://github.com/muratcanozdemir/lattice
 nav:
   - Home: index.md

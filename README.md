@@ -80,16 +80,16 @@ logging.
 
 | | |
 |---|---|
-| [Getting started](https://github.com/muratcanozdemir/lattice/blob/main/docs/getting-started.md) | install, an endpoint, a first call and extraction |
-| [The client](https://github.com/muratcanozdemir/lattice/blob/main/docs/guides/client.md) | rate limits, retries, cost, reusing a client |
-| [Structured extraction](https://github.com/muratcanozdemir/lattice/blob/main/docs/guides/extraction.md) | `extract`, validation retries, `FailureMode` |
-| [DataFrames](https://github.com/muratcanozdemir/lattice/blob/main/docs/guides/dataframes.md) | `semantic_extract`: templates, schemas, nulls, concurrency |
-| [Similarity joins](https://github.com/muratcanozdemir/lattice/blob/main/docs/guides/similarity-joins.md) | `sim_join`: output, exact vs approximate, tuning recall |
-| [Snapshots](https://github.com/muratcanozdemir/lattice/blob/main/docs/guides/snapshots.md) | versioned tables and rollback |
-| [Logging](https://github.com/muratcanozdemir/lattice/blob/main/docs/guides/logging.md) | what is logged, at which level |
-| [API reference](https://github.com/muratcanozdemir/lattice/blob/main/docs/reference.md) | every public function and class |
-| [Examples](https://github.com/muratcanozdemir/lattice/blob/main/docs/examples.md) | complete scripts to copy |
-| [Development](https://github.com/muratcanozdemir/lattice/blob/main/docs/development.md) | tests, contributing, releases |
+| [Getting started](https://muratcanozdemir.github.io/lattice/getting-started/) | install, an endpoint, a first call and extraction |
+| [The client](https://muratcanozdemir.github.io/lattice/guides/client/) | rate limits, retries, cost, reusing a client |
+| [Structured extraction](https://muratcanozdemir.github.io/lattice/guides/extraction/) | `extract`, validation retries, `FailureMode` |
+| [DataFrames](https://muratcanozdemir.github.io/lattice/guides/dataframes/) | `semantic_extract`: templates, schemas, nulls, concurrency |
+| [Similarity joins](https://muratcanozdemir.github.io/lattice/guides/similarity-joins/) | `sim_join`: output, exact vs approximate, tuning recall |
+| [Snapshots](https://muratcanozdemir.github.io/lattice/guides/snapshots/) | versioned tables and rollback |
+| [Logging](https://muratcanozdemir.github.io/lattice/guides/logging/) | what is logged, at which level |
+| [API reference](https://muratcanozdemir.github.io/lattice/reference/) | every public function and class |
+| [Examples](https://muratcanozdemir.github.io/lattice/examples/) | complete scripts to copy |
+| [Development](https://muratcanozdemir.github.io/lattice/development/) | tests, contributing, releases |
 
 Every Python example in this README, the docs and `examples/` is run by
 the test suite, so they stay in step with the code.
@@ -99,7 +99,7 @@ the test suite, so they stay in step with the code.
 Each release is on [PyPI](https://pypi.org/project/lattice-polars/) and
 [GitHub](https://github.com/muratcanozdemir/lattice/releases), with an
 SBOM, SLSA build provenance and `SHA256SUMS`. See
-[Development](https://github.com/muratcanozdemir/lattice/blob/main/docs/development.md#releases)
+[Development](https://muratcanozdemir.github.io/lattice/development/#releases)
 for how to verify a download.
 
 ## What this is not
