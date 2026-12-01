@@ -81,7 +81,9 @@ config = ClientConfig(
     model="gpt-4o-mini",
     rpm=500,                    # your account's limits
     tpm=200_000,
-    price_per_1k=(0.15, 0.60),  # USD per 1K prompt / completion tokens, for cost tracking
+    # USD per 1K prompt / completion tokens, for cost tracking:
+    # gpt-4o-mini's $0.15 / $0.60 per million
+    price_per_1k=(0.00015, 0.0006),
 )
 ```
 

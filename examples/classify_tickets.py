@@ -34,7 +34,9 @@ def client_from_env(metrics: MetricsCollector) -> LLMClient:
         model=os.environ.get("LATTICE_MODEL", "local"),
         api_key=os.environ.get("LATTICE_API_KEY"),
         max_concurrency=4,
-        price_per_1k=(0.15, 0.60),  # your provider's prices; drop for a local model
+        # USD per 1K tokens (prompt, completion): gpt-4o-mini's $0.15 / $0.60
+        # per million. Use your provider's; drop it for a local model.
+        price_per_1k=(0.00015, 0.0006),
     )
     return LLMClient(config, metrics=metrics)
 
