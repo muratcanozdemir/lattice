@@ -16,6 +16,14 @@ nav:
   - Development: development.md
 plugins:
   - techdocs-core
+# Shared look for all project sites, served by muratcanozdemir.github.io.
+theme:
+  name: material
+  font: false
+extra_css:
+  - /theme/v1/mkdocs-material.css
+extra_javascript:
+  - /theme/v1/bar.js
 # Make `mkdocs build --strict` (CI) fail on broken links and anchors.
 validation:
   omitted_files: warn
