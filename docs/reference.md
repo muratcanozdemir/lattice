@@ -13,7 +13,7 @@ A frozen dataclass. Invalid values raise `ValueError` when it is made.
 | Field | Type | Default | Must be |
 |---|---|---|---|
 | `base_url` | `str` | *(required)* | not empty |
-| `api_key` | `str \| None` | `None` | |
+| `api_key` | <code>str &#124; None</code> | `None` | |
 | `model` | `str` | `""` | |
 | `rpm` | `float` | `60.0` | > 0 |
 | `tpm` | `float` | `60_000.0` | > 0 |
@@ -22,9 +22,9 @@ A frozen dataclass. Invalid values raise `ValueError` when it is made.
 | `max_retries` | `int` | `3` | ≥ 0 |
 | `backoff_base_seconds` | `float` | `1.0` | ≥ 0 |
 | `max_retry_after_seconds` | `float` | `60.0` | ≥ 0 |
-| `price_per_1k` | `tuple[float, float] \| None` | `None` | both ≥ 0 |
+| `price_per_1k` | <code>tuple[float, float] &#124; None</code> | `None` | both ≥ 0 |
 | `embedding_model` | `str` | `""` | |
-| `embedding_price_per_1k` | `float \| None` | `None` | ≥ 0 |
+| `embedding_price_per_1k` | <code>float &#124; None</code> | `None` | ≥ 0 |
 
 See [The client](guides/client.md#configuration).
 
@@ -65,7 +65,7 @@ the first is still running. See [Lifecycle](guides/client.md#lifecycle-async-wit
 | Field | Type | |
 |---|---|---|
 | `prompt_tokens`, `completion_tokens`, `total_tokens` | `int` | as reported by the server; `0` when the response has no `usage` |
-| `cost_usd` | `float \| None` | from `price_per_1k`; `None` when unpriced |
+| `cost_usd` | <code>float &#124; None</code> | from `price_per_1k`; `None` when unpriced |
 
 ### `LLMError`
 

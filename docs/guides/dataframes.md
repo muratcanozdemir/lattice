@@ -61,7 +61,7 @@ nested types map to nested Polars types:
 | `Literal[1, 2]`, an `int` `Enum` | `Int64` |
 | `Literal[True, False]` | `Boolean` |
 | `Annotated[T, ...]` (e.g. with `Field(ge=0)`) | as `T` |
-| `T \| None` of any of these | the same, nullable |
+| <code>T &#124; None</code> of any of these | the same, nullable |
 
 ```python
 from typing import Literal
