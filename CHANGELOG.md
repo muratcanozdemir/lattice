@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1](https://github.com/muratcanozdemir/lattice/compare/v0.2.0...v0.2.1) (2026-12-12)
+
+
+### Documentation
+
+* fix stray backslashes in table cells ([3c80f2b](https://github.com/muratcanozdemir/lattice/commit/3c80f2b6a3cdc960dd844b805846eae20a7abb63))
+* fix stray backslashes in table cells ([6b9cd2b](https://github.com/muratcanozdemir/lattice/commit/6b9cd2b910f761ee5cb69ae97281451c1ecf4d5e))
+* use the shared project-site theme ([c1c90de](https://github.com/muratcanozdemir/lattice/commit/c1c90de8bca8a2a87b69b30dfd14eb388a9a1f01))
+* use the shared project-site theme ([7e15053](https://github.com/muratcanozdemir/lattice/commit/7e1505367f9af7df9936374a2e22dc3bbd1a2a8f))
+* use version placeholders in the release commands ([f14fc5e](https://github.com/muratcanozdemir/lattice/commit/f14fc5e5764a473d703803f4c68ca39f1c7764d4))
+* use version placeholders in the release commands ([3692be9](https://github.com/muratcanozdemir/lattice/commit/3692be934f0f06a8d05299b6ad75112d4f79643d))
+
 ## [0.2.0](https://github.com/muratcanozdemir/lattice/compare/v0.1.0...v0.2.0) (2026-12-01)
 
 
