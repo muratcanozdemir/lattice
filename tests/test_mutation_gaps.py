@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 import polars as pl
@@ -115,7 +116,7 @@ def test_semantic_embed_passes_model_and_dimensions_on(sync: bool) -> None:
     route = respx.post(f"{BASE}/v1/embeddings").mock(side_effect=_embeddings)
     client = LLMClient(_config())
     frame = pl.DataFrame({"text": [str(n) for n in range(65)]})
-    options = {
+    options: dict[str, Any] = {
         "text_column": "text",
         "output_column": "vector",
         "client": client,
