@@ -14,6 +14,7 @@ nav:
   - Reference: reference.md
   - Examples: examples.md
   - Development: development.md
+  - Mutation testing: mutation-testing.md
 plugins:
   - techdocs-core
 # Shared look for all project sites, served by muratcanozdemir.github.io.
